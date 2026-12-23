@@ -131,8 +131,11 @@ pub fn build_row(
     // Bare entries have no root to scan: force count/list empty so a links
     // field can never render without its state seg (main guards !bare; this
     // makes it structural).
-    let (broken, broken_list) =
-        if entry.bare { (0, Vec::new()) } else { (broken_list.len() as u32, broken_list) };
+    let (broken, broken_list) = if entry.bare {
+        (0, Vec::new())
+    } else {
+        (broken_list.len() as u32, broken_list)
+    };
     let mut state = state_segments(entry, status);
     if broken > 0 {
         state.push(StateSeg::BrokenLinks(broken));
@@ -141,7 +144,10 @@ pub fn build_row(
         repo: repo.map(str::to_owned),
         remote: None,
         current,
-        branch: entry.branch.clone().unwrap_or_else(|| "(detached)".to_owned()),
+        branch: entry
+            .branch
+            .clone()
+            .unwrap_or_else(|| "(detached)".to_owned()),
         subpath: subpath_of(&entry.path, root, home),
         state,
         broken,
@@ -162,6 +168,7 @@ fn subpath_of(path: &Path, root: &Path, home: Option<&Path>) -> Option<String> {
 
 /// Branch name coloring: type prefix up to the first `/` dim, rest bold.
 fn branch_text(branch: &str, color: bool) -> String {
+    let branch = &escape_controls(branch);
     match branch.split_once('/') {
         Some((prefix, rest)) => format!(
             "{}{}",
@@ -293,7 +300,13 @@ pub fn indent(s: &str, n: usize) -> String {
     let pad = " ".repeat(n);
     let mut out: String = s
         .lines()
-        .map(|l| if l.is_empty() { String::new() } else { format!("{pad}{l}") })
+        .map(|l| {
+            if l.is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{l}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     if s.ends_with('\n') {
@@ -319,7 +332,10 @@ pub fn render_tree(rows: &[Row], opts: &RenderOpts) -> String {
         // depend on key matching (the single-mode hang regression).
         let key = rows[i].repo.clone();
         let end = if opts.group_by_repo {
-            i + rows[i..].iter().take_while(|r| r.repo.as_deref() == key.as_deref()).count()
+            i + rows[i..]
+                .iter()
+                .take_while(|r| r.repo.as_deref() == key.as_deref())
+                .count()
         } else {
             rows.len()
         };
@@ -329,9 +345,17 @@ pub fn render_tree(rows: &[Row], opts: &RenderOpts) -> String {
             } else {
                 String::new()
             };
-            out.push_str(&paint(&format!("{BOLD}{CYAN}"), &format!("{icon}./{name}"), opts.color));
+            out.push_str(&paint(
+                &format!("{BOLD}{CYAN}"),
+                &format!("{icon}./{}", escape_controls(name)),
+                opts.color,
+            ));
             if let Some(remote) = rows[i].remote.as_deref() {
-                out.push_str(&paint(DIM, &format!(" · {remote}"), opts.color));
+                out.push_str(&paint(
+                    DIM,
+                    &format!(" · {}", escape_controls(remote)),
+                    opts.color,
+                ));
             }
             out.push('\n');
         }
@@ -361,9 +385,15 @@ fn render_group(group: &[Row], opts: &RenderOpts) -> String {
         .collect()
 }
 
-/// Visible branch width including the icon slot when icons are on.
+/// Visible branch width including the icon slot when icons are on
+/// (escaped form — the printed text is what must fit).
 fn branch_w(row: &Row, icons: bool) -> usize {
-    if icons { ICON_W + row.branch.chars().count() } else { row.branch.chars().count() }
+    let w = escape_controls(&row.branch).chars().count();
+    if icons {
+        ICON_W + w
+    } else {
+        w
+    }
 }
 
 fn render_row(row: &Row, last: bool, align_w: usize, opts: &RenderOpts) -> String {
@@ -382,12 +412,20 @@ fn render_row(row: &Row, last: bool, align_w: usize, opts: &RenderOpts) -> Strin
     let branch = format!("{icon}{}", branch_text(&row.branch, opts.color));
     if fits_one_line(row, opts.width, opts.icons) {
         let pad = align_w.saturating_sub(branch_w(row, opts.icons)) + GAP;
-        format!("{prefix}{branch}{}{}\n", " ".repeat(pad), tail_text(row, opts.color))
+        format!(
+            "{prefix}{branch}{}{}\n",
+            " ".repeat(pad),
+            tail_text(row, opts.color)
+        )
     } else {
         let cont = if last {
             " ".repeat(PREFIX_W)
         } else {
-            format!("{}{}", paint(DIM, "│", opts.color), " ".repeat(PREFIX_W - 1))
+            format!(
+                "{}{}",
+                paint(DIM, "│", opts.color),
+                " ".repeat(PREFIX_W - 1)
+            )
         };
         format!("{prefix}{branch}\n{cont}{}\n", tail_text(row, opts.color))
     }
@@ -403,17 +441,29 @@ fn tail_text(row: &Row, color: bool) -> String {
         .join(", ");
     match &row.subpath {
         None => state,
-        Some(p) => format!("{state}{}{}", paint(DIM, " · ", color), paint(DIM, p, color)),
+        Some(p) => format!(
+            "{state}{}{}",
+            paint(DIM, " · ", color),
+            paint(DIM, &escape_controls(p), color)
+        ),
     }
 }
 
 /// One-line row: prefix + branch (+icon) + gap + state + separator + path ≤ width.
 fn fits_one_line(row: &Row, width: usize, icons: bool) -> bool {
-    let state_w: usize = row.state.iter().map(|s| seg_text(s).chars().count()).sum::<usize>()
+    let state_w: usize = row
+        .state
+        .iter()
+        .map(|s| seg_text(s).chars().count())
+        .sum::<usize>()
         + 2 * row.state.len().saturating_sub(1);
-    let path_w = row.subpath.as_ref().map_or(0, |p| 3 + p.chars().count());
+    let path_w = row
+        .subpath
+        .as_ref()
+        .map_or(0, |p| 3 + escape_controls(p).chars().count());
     let icon_w = if icons { ICON_W } else { 0 };
-    PREFIX_W + icon_w + row.branch.chars().count() + GAP + state_w + path_w <= width
+    PREFIX_W + icon_w + escape_controls(&row.branch).chars().count() + GAP + state_w + path_w
+        <= width
 }
 
 /// Wraps `text` in ANSI codes when `color` is on.
@@ -425,6 +475,26 @@ fn paint(code: &str, text: &str, color: bool) -> String {
     }
 }
 
+/// Escapes C0 control characters (`< 0x20`) and DEL as `\xNN` — git paths,
+/// branches and symlink names may carry them, and raw controls corrupt the
+/// terminal (cursor moves, swallowed lines, broken colors). Cyrillic and
+/// spaces pass through untouched. Idempotent: the escaped output is all
+/// printable ASCII, so re-escaping is a no-op.
+fn escape_controls(s: &str) -> String {
+    if !s.chars().any(|c| c < ' ' || c == '\u{7f}') {
+        return s.to_owned();
+    }
+    s.chars()
+        .map(|c| {
+            if c < ' ' || c == '\u{7f}' {
+                format!("\\x{:02x}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 // ── block mode (-b): one labeled full-width card per worktree ──────────
 
 /// Label column: fixed field names (max `branch` = 6) + 2-space gap.
@@ -434,7 +504,10 @@ const MIN_BLOCK_W: usize = 24;
 
 fn render_blocks(rows: &[Row], opts: &RenderOpts) -> String {
     // Each card ends with a newline; the join adds the blank separator.
-    rows.iter().map(|r| render_block(r, opts)).collect::<Vec<_>>().join("\n")
+    rows.iter()
+        .map(|r| render_block(r, opts))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn render_block(row: &Row, opts: &RenderOpts) -> String {
@@ -448,6 +521,8 @@ fn render_block(row: &Row, opts: &RenderOpts) -> String {
             .iter()
             .map(|(name, target)| {
                 // │ + space + label column + name + " -> " + target + pad(≥1) + │
+                // Escaped lengths — the printed form is what must fit.
+                let (name, target) = (escape_controls(name), escape_controls(target));
                 2 + 1 + LABEL_W + name.chars().count() + 4 + target.chars().count() + 1
             })
             .max()
@@ -466,12 +541,16 @@ fn render_block(row: &Row, opts: &RenderOpts) -> String {
     let remote_seg = row
         .remote
         .as_deref()
-        .map(|r| paint(DIM, &format!(" · {r}"), opts.color))
+        .map(|r| paint(DIM, &format!(" · {}", escape_controls(r)), opts.color))
         .unwrap_or_default();
-    let used = 3 + label.chars().count()
+    let used = 3
+        + label.chars().count()
         + if opts.icons { ICON_W } else { 0 }
         + if row.current { 2 } else { 0 }
-        + row.remote.as_deref().map_or(0, |r| 3 + r.chars().count())
+        + row
+            .remote
+            .as_deref()
+            .map_or(0, |r| 3 + escape_controls(r).chars().count())
         + 1;
     let icon = if opts.icons {
         format!("{} ", paint(CYAN, ICON_FOLDER, opts.color))
@@ -518,25 +597,36 @@ fn render_block(row: &Row, opts: &RenderOpts) -> String {
 /// (`../sibling`, `~/wt`); `./repo/../x` would be noise.
 fn block_label(row: &Row) -> String {
     match (&row.repo, &row.subpath) {
-        (Some(r), None) => format!("./{r}"),
-        (Some(_), Some(s)) if s.starts_with("..") || s.starts_with('~') => s.clone(),
-        (Some(r), Some(s)) => format!("./{r}/{s}"),
+        (Some(r), None) => format!("./{}", escape_controls(r)),
+        (Some(_), Some(s)) if s.starts_with("..") || s.starts_with('~') => escape_controls(s),
+        (Some(r), Some(s)) => format!("./{}/{}", escape_controls(r), escape_controls(s)),
         (None, None) => "./".to_owned(),
-        (None, Some(s)) if s.starts_with("..") || s.starts_with('~') => s.clone(),
-        (None, Some(s)) => format!("./{s}"),
+        (None, Some(s)) if s.starts_with("..") || s.starts_with('~') => escape_controls(s),
+        (None, Some(s)) => format!("./{}", escape_controls(s)),
     }
 }
 
 /// Labeled field lines (branch / status / remote / links / last). Branch and
 /// last wrap at the value column; status/remote/links are short single-liners
 /// (links gains one continuation line per broken symlink in detail mode).
-fn block_fields(row: &Row, budget: usize, color: bool, detail: bool) -> Vec<(&'static str, Vec<String>)> {
+fn block_fields(
+    row: &Row,
+    budget: usize,
+    color: bool,
+    detail: bool,
+) -> Vec<(&'static str, Vec<String>)> {
     let mut fields = vec![(
         "branch",
-        char_chunks(&row.branch, budget)
+        char_chunks(&escape_controls(&row.branch), budget)
             .iter()
             .enumerate()
-            .map(|(i, c)| if i == 0 { branch_text(c, color) } else { paint(BOLD, c, color) })
+            .map(|(i, c)| {
+                if i == 0 {
+                    branch_text(c, color)
+                } else {
+                    paint(BOLD, c, color)
+                }
+            })
             .collect::<Vec<_>>(),
     )];
     if let Some(first) = row.state.first() {
@@ -571,17 +661,21 @@ fn block_fields(row: &Row, budget: usize, color: bool, detail: bool) -> Vec<(&'s
         fields.push(("links", lines));
     }
     if let Some(last) = &row.last {
-        let plain = format!("{} · {}", last.age, last.subject);
+        let plain = format!("{} · {}", last.age, escape_controls(&last.subject));
         fields.push((
             "last",
-            char_chunks(&plain, budget).iter().map(|c| paint(DIM, c, color)).collect(),
+            char_chunks(&plain, budget)
+                .iter()
+                .map(|c| paint(DIM, c, color))
+                .collect(),
         ));
     }
     fields
 }
 
 /// Splits `s` into chunks of at most `n` chars (ANSI-free input only).
-fn char_chunks(s: &str, n: usize) -> Vec<String> {    if n == 0 {
+fn char_chunks(s: &str, n: usize) -> Vec<String> {
+    if n == 0 {
         return vec![s.to_owned()];
     }
     s.chars()
@@ -611,21 +705,33 @@ fn visible_len(s: &str) -> usize {
 fn broken_link_lines(links: &[(String, String)], color: bool) -> Vec<String> {
     links
         .iter()
-        .map(|(name, target)| format!("{name}{}", paint(DIM, &format!(" -> {target}"), color)))
+        .map(|(name, target)| {
+            let name = escape_controls(name);
+            let target = escape_controls(target);
+            format!("{name}{}", paint(DIM, &format!(" -> {target}"), color))
+        })
         .collect()
 }
 
 /// Per-file continuation lines under the `status` field (`-bp`):
 /// `M modified  src/a.rs  +12 −3` — letters/label dim, counts colored.
 fn file_lines(files: &[FileLine], color: bool) -> Vec<String> {
-    let path_w = files.iter().map(|f| f.path.chars().count()).max().unwrap_or(0).min(28);
+    // Escaped once up front: alignment width and padding use the printed form.
+    let paths: Vec<String> = files.iter().map(|f| escape_controls(&f.path)).collect();
+    let path_w = paths
+        .iter()
+        .map(|p| p.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(28);
     files
         .iter()
+        .zip(&paths)
         .take(MAX_FILES)
-        .map(|f| {
+        .map(|(f, path)| {
             let letters = paint(DIM, &f.letters, color);
             let label = paint(DIM, change_label(&f.letters), color);
-            let path = format!("{:<path_w$}", f.path, path_w = path_w);
+            let path = format!("{:<path_w$}", path, path_w = path_w);
             let counts = match (f.added, f.deleted) {
                 (Some(a), Some(d)) => format!(
                     "{}{}",
@@ -678,12 +784,23 @@ mod tests {
     fn status(dirty: u32, ahead: u32, behind: u32) -> WorktreeStatus {
         WorktreeStatus {
             dirty_files: dirty,
-            track: Some(TrackInfo { ahead, behind, gone: false }),
+            track: Some(TrackInfo {
+                ahead,
+                behind,
+                gone: false,
+            }),
         }
     }
 
     fn wide_opts() -> RenderOpts {
-        RenderOpts { width: 200, color: false, group_by_repo: false, blocks: false, icons: false, detail: false }
+        RenderOpts {
+            width: 200,
+            color: false,
+            group_by_repo: false,
+            blocks: false,
+            icons: false,
+            detail: false,
+        }
     }
 
     // ── state segments ────────────────────────────────────────────────
@@ -702,30 +819,51 @@ mod tests {
         );
         let gone = WorktreeStatus {
             dirty_files: 1,
-            track: Some(TrackInfo { ahead: 0, behind: 0, gone: true }),
+            track: Some(TrackInfo {
+                ahead: 0,
+                behind: 0,
+                gone: true,
+            }),
         };
         assert_eq!(
             state_segments(&e, &gone),
             vec![StateSeg::Dirty(1), StateSeg::UpstreamGone]
         );
-        let bare = WorktreeEntry { path: PathBuf::from("/r"), branch: None, bare: true };
-        assert_eq!(state_segments(&bare, &WorktreeStatus::default()), vec![StateSeg::Bare]);
+        let bare = WorktreeEntry {
+            path: PathBuf::from("/r"),
+            branch: None,
+            bare: true,
+        };
+        assert_eq!(
+            state_segments(&bare, &WorktreeStatus::default()),
+            vec![StateSeg::Bare]
+        );
     }
 
     // ── relativize ────────────────────────────────────────────────────
 
     #[test]
     fn relativize_inside_root_and_root_itself() {
-        assert_eq!(relativize(Path::new("/r/wt"), Path::new("/r"), None), "./wt");
+        assert_eq!(
+            relativize(Path::new("/r/wt"), Path::new("/r"), None),
+            "./wt"
+        );
         assert_eq!(relativize(Path::new("/r"), Path::new("/r"), None), "./");
     }
 
     #[test]
     fn relativize_shallow_up_then_home_fallback() {
-        assert_eq!(relativize(Path::new("/a/b/other"), Path::new("/a/b/repo"), None), "../other");
+        assert_eq!(
+            relativize(Path::new("/a/b/other"), Path::new("/a/b/repo"), None),
+            "../other"
+        );
         // 3 levels up exceeds the shallow budget → home-abbreviated absolute.
         assert_eq!(
-            relativize(Path::new("/x/y/z"), Path::new("/a/b/c/d"), Some(Path::new("/x"))),
+            relativize(
+                Path::new("/x/y/z"),
+                Path::new("/a/b/c/d"),
+                Some(Path::new("/x"))
+            ),
             "~/y/z"
         );
     }
@@ -745,8 +883,15 @@ mod tests {
         assert_eq!(row.subpath.as_deref(), Some(".wt/x"));
         assert!(row.current);
         // The root worktree itself has no tail path — header names it.
-        let root_row =
-            build_row(&entry(Some("main"), "/r"), &WorktreeStatus::default(), false, Path::new("/r"), None, None, Vec::new());
+        let root_row = build_row(
+            &entry(Some("main"), "/r"),
+            &WorktreeStatus::default(),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
+        );
         assert_eq!(root_row.subpath, None);
     }
 
@@ -783,9 +928,25 @@ mod tests {
     #[test]
     fn tree_connectors_marker_and_single_lines() {
         let rows = vec![
-            build_row(&entry(Some("develop"), "/r"), &status(0, 0, 1), true, Path::new("/r"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("develop"), "/r"),
+                &status(0, 0, 1),
+                true,
+                Path::new("/r"),
+                None,
+                None,
+                Vec::new(),
+            ),
             long_branch_row(None, false),
-            build_row(&entry(Some("staging"), "/r/.wt/s"), &status(1, 0, 11), false, Path::new("/r"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("staging"), "/r/.wt/s"),
+                &status(1, 0, 11),
+                false,
+                Path::new("/r"),
+                None,
+                None,
+                Vec::new(),
+            ),
         ];
         let out = render_tree(&rows, &wide_opts());
         let lines: Vec<&str> = out.lines().collect();
@@ -793,16 +954,35 @@ mod tests {
         assert!(lines[0].starts_with("\u{251c}\u{2500}* develop"));
         assert!(lines[1].starts_with("\u{251c}\u{2500}  feature/"));
         assert!(lines[2].starts_with("\u{2514}\u{2500}  staging"));
-        assert!(lines[0].ends_with("clean, \u{2193}1"), "root worktree: no tail path");
+        assert!(
+            lines[0].ends_with("clean, \u{2193}1"),
+            "root worktree: no tail path"
+        );
         assert!(lines[2].ends_with("1 dirty, \u{2193}11 · .wt/s"));
     }
 
     #[test]
     fn tree_aligns_state_column_for_single_lines() {
         let rows = vec![
-            build_row(&entry(Some("develop"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("develop"), "/r"),
+                &status(0, 0, 0),
+                false,
+                Path::new("/r"),
+                None,
+                None,
+                Vec::new(),
+            ),
             long_branch_row(None, false),
-            build_row(&entry(Some("staging"), "/r/.wt/s"), &status(1, 0, 0), false, Path::new("/r"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("staging"), "/r/.wt/s"),
+                &status(1, 0, 0),
+                false,
+                Path::new("/r"),
+                None,
+                None,
+                Vec::new(),
+            ),
         ];
         let out = render_tree(&rows, &wide_opts());
         let lines: Vec<&str> = out.lines().collect();
@@ -814,11 +994,34 @@ mod tests {
     #[test]
     fn tree_wraps_long_branch_into_two_lines() {
         let rows = vec![
-            build_row(&entry(Some("develop"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("develop"), "/r"),
+                &status(0, 0, 0),
+                false,
+                Path::new("/r"),
+                None,
+                None,
+                Vec::new(),
+            ),
             long_branch_row(None, false),
-            build_row(&entry(Some("staging"), "/r/.wt/s"), &status(1, 0, 0), false, Path::new("/r"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("staging"), "/r/.wt/s"),
+                &status(1, 0, 0),
+                false,
+                Path::new("/r"),
+                None,
+                None,
+                Vec::new(),
+            ),
         ];
-        let opts = RenderOpts { width: 80, color: false, group_by_repo: false, blocks: false, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: false,
+            blocks: false,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&rows, &opts);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 4, "long branch row takes two lines");
@@ -826,8 +1029,23 @@ mod tests {
         assert!(lines[2].starts_with("\u{2502}   3 dirty"));
         assert!(lines[2].ends_with("· support_tasks/.wt/x"));
         // Last row wraps too (short branch, but width budget shared): continuation is blank.
-        let last_opts = RenderOpts { width: 10, color: false, group_by_repo: false, blocks: false, icons: false, detail: false };
-        let solo = vec![build_row(&entry(Some("m"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new())];
+        let last_opts = RenderOpts {
+            width: 10,
+            color: false,
+            group_by_repo: false,
+            blocks: false,
+            icons: false,
+            detail: false,
+        };
+        let solo = vec![build_row(
+            &entry(Some("m"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
+        )];
         let solo_out = render_tree(&solo, &last_opts);
         let solo_lines: Vec<&str> = solo_out.lines().collect();
         assert_eq!(solo_lines.len(), 2);
@@ -837,10 +1055,33 @@ mod tests {
     #[test]
     fn tree_scan_mode_group_headers_and_blank_lines() {
         let rows = vec![
-            build_row(&entry(Some("main"), "/r/api"), &status(0, 0, 0), false, Path::new("/r"), None, Some("api"), Vec::new()),
-            build_row(&entry(Some("dev"), "/r/web"), &status(0, 0, 0), false, Path::new("/r"), None, Some("web"), Vec::new()),
+            build_row(
+                &entry(Some("main"), "/r/api"),
+                &status(0, 0, 0),
+                false,
+                Path::new("/r"),
+                None,
+                Some("api"),
+                Vec::new(),
+            ),
+            build_row(
+                &entry(Some("dev"), "/r/web"),
+                &status(0, 0, 0),
+                false,
+                Path::new("/r"),
+                None,
+                Some("web"),
+                Vec::new(),
+            ),
         ];
-        let opts = RenderOpts { width: 200, color: false, group_by_repo: true, blocks: false, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 200,
+            color: false,
+            group_by_repo: true,
+            blocks: false,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&rows, &opts);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "./api");
@@ -856,8 +1097,24 @@ mod tests {
         // still show the `./repo` header — a bare `└─* main` looked like a
         // nameless root.
         let rows = vec![
-            build_row(&entry(Some("main"), "/r/crm"), &status(0, 0, 0), true, Path::new("/r/crm"), None, Some("crm"), Vec::new()),
-            build_row(&entry(Some("dev"), "/r/crm/.wt/w"), &status(1, 0, 0), false, Path::new("/r/crm"), None, None, Vec::new()),
+            build_row(
+                &entry(Some("main"), "/r/crm"),
+                &status(0, 0, 0),
+                true,
+                Path::new("/r/crm"),
+                None,
+                Some("crm"),
+                Vec::new(),
+            ),
+            build_row(
+                &entry(Some("dev"), "/r/crm/.wt/w"),
+                &status(1, 0, 0),
+                false,
+                Path::new("/r/crm"),
+                None,
+                None,
+                Vec::new(),
+            ),
         ];
         let out = render_tree(&rows, &wide_opts());
         let lines: Vec<&str> = out.lines().collect();
@@ -869,37 +1126,99 @@ mod tests {
 
     #[test]
     fn origin_shown_in_tree_and_block_headers() {
-        let mut row = build_row(&entry(Some("main"), "/r/api"), &status(0, 0, 0), false, Path::new("/r"), None, Some("api"), Vec::new());
+        let mut row = build_row(
+            &entry(Some("main"), "/r/api"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            Some("api"),
+            Vec::new(),
+        );
         row.remote = Some("github.com/apilot/lsw".to_owned());
         let tree = render_tree(&[row.clone()], &wide_opts());
-        assert!(tree.contains("./api · github.com/apilot/lsw"), "tree header: {tree:?}");
-        let blocks = RenderOpts { width: 80, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
+        assert!(
+            tree.contains("./api · github.com/apilot/lsw"),
+            "tree header: {tree:?}"
+        );
+        let blocks = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let card = render_tree(&[row], &blocks);
         let first = card.lines().next().unwrap();
-        assert!(first.contains("· github.com/apilot/lsw"), "block header: {first:?}");
+        assert!(
+            first.contains("· github.com/apilot/lsw"),
+            "block header: {first:?}"
+        );
         assert!(first.ends_with('┐'), "still closed with remote");
-        assert_eq!(first.chars().count(), 79, "card width = width−1, fill shrinks for remote");
+        assert_eq!(
+            first.chars().count(),
+            79,
+            "card width = width−1, fill shrinks for remote"
+        );
     }
 
     #[test]
-    fn icons_render_in_headers_and_rows_and_turn_off() {        let rows = vec![
-            build_row(&entry(Some("main"), "/r/api"), &status(0, 0, 0), false, Path::new("/r"), None, Some("api"), Vec::new()),
-        ];
-        let on = RenderOpts { width: 200, color: false, group_by_repo: true, blocks: false, icons: true, detail: false };
+    fn icons_render_in_headers_and_rows_and_turn_off() {
+        let rows = vec![build_row(
+            &entry(Some("main"), "/r/api"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            Some("api"),
+            Vec::new(),
+        )];
+        let on = RenderOpts {
+            width: 200,
+            color: false,
+            group_by_repo: true,
+            blocks: false,
+            icons: true,
+            detail: false,
+        };
         let out = render_tree(&rows, &on);
         assert!(out.contains("\u{f07b}"), "folder icon on repo header");
         assert!(out.contains("\u{e0a0}"), "branch icon on row");
-        let off_opts = RenderOpts { width: 200, color: false, group_by_repo: true, blocks: false, icons: false, detail: false };
+        let off_opts = RenderOpts {
+            width: 200,
+            color: false,
+            group_by_repo: true,
+            blocks: false,
+            icons: false,
+            detail: false,
+        };
         let plain = render_tree(&rows, &off_opts);
-        assert!(!plain.contains('\u{f07b}') && !plain.contains('\u{e0a0}'), "icons off → ascii only");
+        assert!(
+            !plain.contains('\u{f07b}') && !plain.contains('\u{e0a0}'),
+            "icons off → ascii only"
+        );
     }
 
     #[test]
     fn block_header_carries_folder_icon() {
         let rows = vec![build_row(
-            &entry(Some("main"), "/r/api"), &status(0, 0, 0), false, Path::new("/r"), None, Some("api"), Vec::new(),
+            &entry(Some("main"), "/r/api"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            Some("api"),
+            Vec::new(),
         )];
-        let on = RenderOpts { width: 60, color: false, group_by_repo: true, blocks: true, icons: true, detail: false };
+        let on = RenderOpts {
+            width: 60,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: true,
+            detail: false,
+        };
         let out = render_tree(&rows, &on);
         let first = out.lines().next().unwrap();
         assert!(first.starts_with("┌─ \u{f07b} ./api"), "header: {first:?}");
@@ -922,9 +1241,19 @@ mod tests {
             last: None,
             files: Vec::new(),
         };
-        let opts =
-            RenderOpts { width: 60, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
-        let first = render_tree(&[row], &opts).lines().next().unwrap().to_owned();
+        let opts = RenderOpts {
+            width: 60,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
+        let first = render_tree(&[row], &opts)
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
         assert!(first.contains("┌─ ../wt-a"), "header: {first:?}");
         assert!(!first.contains("/.."), "no unnormalized up-path: {first:?}");
     }
@@ -944,16 +1273,34 @@ mod tests {
             last: None,
             files: Vec::new(),
         };
-        let opts =
-            RenderOpts { width: 60, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
-        let first = render_tree(&[row], &opts).lines().next().unwrap().to_owned();
+        let opts = RenderOpts {
+            width: 60,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
+        let first = render_tree(&[row], &opts)
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
         assert!(first.contains("┌─ ./proj/.wt/fix-1"), "header: {first:?}");
     }
 
     #[test]
     fn icon_width_counts_toward_fit() {
         // Same row: fits at 24 without icons, wraps with icons (+2 chars).
-        let row = build_row(&entry(Some("m"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new());
+        let row = build_row(
+            &entry(Some("m"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
+        );
         assert!(fits_one_line(&row, 13, false));
         assert!(!fits_one_line(&row, 13, true));
     }
@@ -962,10 +1309,23 @@ mod tests {
 
     #[test]
     fn tree_colors_are_semantic_ansi() {
-        let rows = vec![
-            build_row(&entry(Some("develop"), "/r"), &status(0, 1, 2), true, Path::new("/r"), None, None, Vec::new()),
-        ];
-        let opts = RenderOpts { width: 200, color: true, group_by_repo: false, blocks: false, icons: false, detail: false };
+        let rows = vec![build_row(
+            &entry(Some("develop"), "/r"),
+            &status(0, 1, 2),
+            true,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
+        )];
+        let opts = RenderOpts {
+            width: 200,
+            color: true,
+            group_by_repo: false,
+            blocks: false,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&rows, &opts);
         assert!(out.contains(GREEN), "marker/clean green");
         assert!(out.contains(CYAN), "ahead cyan");
@@ -975,7 +1335,15 @@ mod tests {
 
     #[test]
     fn tree_no_color_is_plain() {
-        let rows = vec![build_row(&entry(Some("m"), "/r"), &status(2, 0, 0), false, Path::new("/r"), None, None, Vec::new())];
+        let rows = vec![build_row(
+            &entry(Some("m"), "/r"),
+            &status(2, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
+        )];
         assert!(!render_tree(&rows, &wide_opts()).contains('\x1b'));
     }
 
@@ -996,20 +1364,30 @@ mod tests {
     fn indent_shifts_every_line_keeps_trailing_newline() {
         assert_eq!(indent("a\nb\n", 4), "    a\n    b\n");
         assert_eq!(indent("a\nb", 2), "  a\n  b");
-        assert_eq!(indent("a\n\nb\n", 2), "  a\n\n  b\n", "blank lines stay empty");
+        assert_eq!(
+            indent("a\n\nb\n", 2),
+            "  a\n\n  b\n",
+            "blank lines stay empty"
+        );
     }
 
     fn dirty_row() -> Row {
         let mut row = build_row(
             &entry(Some("feature/AREN-1/do_stuff"), "/w/crm"),
-            &WorktreeStatus { dirty_files: 3, track: None },
+            &WorktreeStatus {
+                dirty_files: 3,
+                track: None,
+            },
             false,
             Path::new("/w/crm"),
             None,
             Some("crm"),
             Vec::new(),
         );
-        row.last = Some(Last { age: "2h".to_owned(), subject: "fix core".to_owned() });
+        row.last = Some(Last {
+            age: "2h".to_owned(),
+            subject: "fix core".to_owned(),
+        });
         row.files = vec![
             FileLine {
                 letters: "M".to_owned(),
@@ -1029,12 +1407,27 @@ mod tests {
 
     #[test]
     fn block_card_layout_fields_and_width() {
-        let opts = RenderOpts { width: 60, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 60,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&[dirty_row()], &opts);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 8, "header + 4 fields (status has 3 lines) + footer");
+        assert_eq!(
+            lines.len(),
+            8,
+            "header + 4 fields (status has 3 lines) + footer"
+        );
         assert!(lines[0].starts_with("┌─ ./crm"), "header: {}", lines[0]);
-        assert_eq!(lines[0].chars().count(), 59, "card = width − 4-indent budget − 1 inset");
+        assert_eq!(
+            lines[0].chars().count(),
+            59,
+            "card = width − 4-indent budget − 1 inset"
+        );
         assert!(lines[0].ends_with('┐'), "top border closed");
         assert!(lines[1].starts_with("│ branch  feature/AREN-1/do_stuff"));
         assert!(lines[1].ends_with('│'), "field line closed");
@@ -1049,7 +1442,14 @@ mod tests {
 
     #[test]
     fn block_cards_separated_by_blank_line() {
-        let opts = RenderOpts { width: 60, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 60,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let mut second = dirty_row();
         second.repo = Some("web".to_owned());
         let out = render_tree(&[dirty_row(), second], &opts);
@@ -1060,21 +1460,44 @@ mod tests {
 
     #[test]
     fn block_wraps_long_branch_at_value_column() {
-        let opts = RenderOpts { width: 30, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 30,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&[dirty_row()], &opts);
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[1].starts_with("│ branch  feature/AREN-1/do_"), "wrapped at budget 18");
-        assert!(lines[2].starts_with("│         stuff"), "continuation aligned at value col");
+        assert!(
+            lines[1].starts_with("│ branch  feature/AREN-1/do_"),
+            "wrapped at budget 18"
+        );
+        assert!(
+            lines[2].starts_with("│         stuff"),
+            "continuation aligned at value col"
+        );
         assert_eq!(lines.len(), 9, "one extra line from the wrap");
     }
 
     #[test]
     fn block_colors_are_semantic() {
-        let opts = RenderOpts { width: 60, color: true, group_by_repo: true, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 60,
+            color: true,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&[dirty_row()], &opts);
         assert!(out.contains(&format!("{BOLD}{CYAN}")), "header bold cyan");
         assert!(out.contains(YELLOW), "dirty yellow");
-        assert!(out.contains(GREEN) && out.contains(RED), "+green −red counts");
+        assert!(
+            out.contains(GREEN) && out.contains(RED),
+            "+green −red counts"
+        );
         assert!(out.contains(DIM) && out.contains(BOLD) && out.contains(RESET));
     }
 
@@ -1089,7 +1512,14 @@ mod tests {
                 deleted: Some(0),
             })
             .collect();
-        let opts = RenderOpts { width: 80, color: false, group_by_repo: true, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: true,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&[row], &opts);
         assert!(out.contains("… +3 more"), "13 files − 10 shown = 3 more");
     }
@@ -1109,7 +1539,24 @@ mod tests {
     fn visible_len_skips_ansi() {
         assert_eq!(visible_len("plain"), 5);
         assert_eq!(visible_len("\x1b[1mabc\x1b[0m"), 3);
-        assert_eq!(visible_len("a\x1b[31;1mb\nc"), 4, "each char counts, incl newline");
+        assert_eq!(
+            visible_len("a\x1b[31;1mb\nc"),
+            4,
+            "each char counts, incl newline"
+        );
+    }
+
+    #[test]
+    fn escape_controls_masks_c0_and_del_keeps_printable() {
+        assert_eq!(escape_controls("a\u{1}b"), "a\\x01b");
+        assert_eq!(escape_controls("\u{7f}x"), "\\x7fx");
+        assert_eq!(escape_controls("tab\there"), "tab\\x09here");
+        assert_eq!(
+            escape_controls("файл a b"),
+            "файл a b",
+            "cyrillic and spaces pass through"
+        );
+        assert_eq!(escape_controls(""), "");
     }
 
     // ── broken symlinks (`-s`) ────────────────────────────────────────
@@ -1124,19 +1571,56 @@ mod tests {
     #[test]
     fn build_row_appends_broken_seg_only_when_positive_and_not_bare() {
         let row = build_row(
-            &entry(Some("main"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None,
-            vec![("a".to_owned(), "x".to_owned()), ("b".to_owned(), "y".to_owned())],
+            &entry(Some("main"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            vec![
+                ("a".to_owned(), "x".to_owned()),
+                ("b".to_owned(), "y".to_owned()),
+            ],
         );
         assert_eq!(row.broken, 2);
-        assert_eq!(row.state.last(), Some(&StateSeg::BrokenLinks(2)), "seg after existing state segs");
+        assert_eq!(
+            row.state.last(),
+            Some(&StateSeg::BrokenLinks(2)),
+            "seg after existing state segs"
+        );
         let zero = build_row(
-            &entry(Some("main"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new(),
+            &entry(Some("main"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
         );
         assert_eq!(zero.broken, 0);
-        assert!(!zero.state.iter().any(|s| matches!(s, StateSeg::BrokenLinks(_))));
-        let bare = WorktreeEntry { path: PathBuf::from("/r"), branch: None, bare: true };
-        let bare_row = build_row(&bare, &WorktreeStatus::default(), false, Path::new("/r"), None, None, vec![("x".to_owned(), "y".to_owned())]);
-        assert_eq!(bare_row.state, vec![StateSeg::Bare], "bare: never a broken seg");
+        assert!(!zero
+            .state
+            .iter()
+            .any(|s| matches!(s, StateSeg::BrokenLinks(_))));
+        let bare = WorktreeEntry {
+            path: PathBuf::from("/r"),
+            branch: None,
+            bare: true,
+        };
+        let bare_row = build_row(
+            &bare,
+            &WorktreeStatus::default(),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            vec![("x".to_owned(), "y".to_owned())],
+        );
+        assert_eq!(
+            bare_row.state,
+            vec![StateSeg::Bare],
+            "bare: never a broken seg"
+        );
         assert_eq!(bare_row.broken, 0, "bare: count forced to 0");
         assert!(bare_row.broken_list.is_empty(), "bare: list forced empty");
     }
@@ -1144,8 +1628,16 @@ mod tests {
     #[test]
     fn tree_tail_shows_broken_links_token() {
         let rows = vec![build_row(
-            &entry(Some("main"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None,
-            vec![("a".to_owned(), "x".to_owned()), ("b".to_owned(), "y".to_owned())],
+            &entry(Some("main"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            vec![
+                ("a".to_owned(), "x".to_owned()),
+                ("b".to_owned(), "y".to_owned()),
+            ],
         )];
         let out = render_tree(&rows, &wide_opts());
         assert!(out.contains("clean, 2 broken links"), "tree tail: {out:?}");
@@ -1154,41 +1646,112 @@ mod tests {
     #[test]
     fn block_card_links_field_after_remote_not_merged_into_it() {
         let row = build_row(
-            &entry(Some("main"), "/r"), &status(0, 1, 2), false, Path::new("/r"), None, None,
-            vec![("a".to_owned(), "x".to_owned()), ("b".to_owned(), "y".to_owned())],
+            &entry(Some("main"), "/r"),
+            &status(0, 1, 2),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            vec![
+                ("a".to_owned(), "x".to_owned()),
+                ("b".to_owned(), "y".to_owned()),
+            ],
         );
-        let plain = RenderOpts { width: 80, color: false, group_by_repo: false, blocks: true, icons: false, detail: false };
+        let plain = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(std::slice::from_ref(&row), &plain);
         let lines: Vec<&str> = out.lines().collect();
-        let remote = lines.iter().position(|l| l.starts_with("│ remote")).expect("remote field present");
-        let links = lines.iter().position(|l| l.starts_with("│ links   2 broken")).expect("links field present");
+        let remote = lines
+            .iter()
+            .position(|l| l.starts_with("│ remote"))
+            .expect("remote field present");
+        let links = lines
+            .iter()
+            .position(|l| l.starts_with("│ links   2 broken"))
+            .expect("links field present");
         assert!(remote < links, "links card field comes after remote");
-        assert!(lines[remote].contains("↑1, ↓2"), "remote keeps upstream text: {:?}", lines[remote]);
-        assert!(!lines[remote].contains("broken"), "broken must not leak into remote: {:?}", lines[remote]);
-        let colored = RenderOpts { width: 80, color: true, group_by_repo: false, blocks: true, icons: false, detail: false };
+        assert!(
+            lines[remote].contains("↑1, ↓2"),
+            "remote keeps upstream text: {:?}",
+            lines[remote]
+        );
+        assert!(
+            !lines[remote].contains("broken"),
+            "broken must not leak into remote: {:?}",
+            lines[remote]
+        );
+        let colored = RenderOpts {
+            width: 80,
+            color: true,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let colored_out = render_tree(&[row], &colored);
-        assert!(colored_out.contains(&format!("{RED}2 broken{RESET}")), "links value red: {colored_out:?}");
+        assert!(
+            colored_out.contains(&format!("{RED}2 broken{RESET}")),
+            "links value red: {colored_out:?}"
+        );
     }
 
     #[test]
     fn block_card_without_broken_has_no_links_field() {
         let row = build_row(
-            &entry(Some("main"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new(),
+            &entry(Some("main"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
         );
-        let opts = RenderOpts { width: 80, color: false, group_by_repo: false, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&[row], &opts);
-        assert!(!out.lines().any(|l| l.starts_with("│ links")), "no links field when broken = 0");
+        assert!(
+            !out.lines().any(|l| l.starts_with("│ links")),
+            "no links field when broken = 0"
+        );
     }
 
     #[test]
     fn block_detail_mode_without_broken_has_no_links_field() {
         // `-bp` without `-s`: detail rendering active, but nothing scanned.
         let row = build_row(
-            &entry(Some("main"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None, Vec::new(),
+            &entry(Some("main"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
+            Vec::new(),
         );
-        let opts = RenderOpts { width: 80, color: false, group_by_repo: false, blocks: true, icons: false, detail: true };
+        let opts = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: true,
+        };
         let out = render_tree(&[row], &opts);
-        assert!(!out.lines().any(|l| l.starts_with("│ links")), "no links field without -s");
+        assert!(
+            !out.lines().any(|l| l.starts_with("│ links")),
+            "no links field without -s"
+        );
     }
 
     // ── broken symlink list (`-bps`) ──────────────────────────────────
@@ -1196,7 +1759,12 @@ mod tests {
     /// Pre-sorted like `git::broken_symlinks_of` returns it.
     fn broken_list_row() -> Row {
         build_row(
-            &entry(Some("main"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None,
+            &entry(Some("main"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
             vec![
                 (".env.local".to_owned(), "/mnt/secrets/app.env".to_owned()),
                 ("vendor".to_owned(), "/opt/cuda-12.4".to_owned()),
@@ -1206,10 +1774,20 @@ mod tests {
 
     #[test]
     fn block_detail_lists_broken_links_under_count() {
-        let opts = RenderOpts { width: 80, color: false, group_by_repo: false, blocks: true, icons: false, detail: true };
+        let opts = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: true,
+        };
         let out = render_tree(&[broken_list_row()], &opts);
         let lines: Vec<&str> = out.lines().collect();
-        let links = lines.iter().position(|l| l.starts_with("│ links   2 broken")).expect("count line");
+        let links = lines
+            .iter()
+            .position(|l| l.starts_with("│ links   2 broken"))
+            .expect("count line");
         assert!(
             lines[links + 1].starts_with("│         .env.local -> /mnt/secrets/app.env"),
             "{:?}",
@@ -1227,10 +1805,20 @@ mod tests {
 
     #[test]
     fn block_without_detail_keeps_count_only() {
-        let opts = RenderOpts { width: 80, color: false, group_by_repo: false, blocks: true, icons: false, detail: false };
+        let opts = RenderOpts {
+            width: 80,
+            color: false,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: false,
+        };
         let out = render_tree(&[broken_list_row()], &opts);
         assert!(out.contains("│ links   2 broken"), "count stays: {out:?}");
-        assert!(!out.contains(".env.local") && !out.contains("-> "), "no list lines without -p");
+        assert!(
+            !out.contains(".env.local") && !out.contains("-> "),
+            "no list lines without -p"
+        );
     }
 
     #[test]
@@ -1245,10 +1833,22 @@ mod tests {
     fn long_broken_target_widens_card() {
         let long = "/mnt/very/long/path/to/external/library/exceeding-normal-card-width";
         let row = build_row(
-            &entry(Some("m"), "/r"), &status(0, 0, 0), false, Path::new("/r"), None, None,
+            &entry(Some("m"), "/r"),
+            &status(0, 0, 0),
+            false,
+            Path::new("/r"),
+            None,
+            None,
             vec![("vendor".to_owned(), long.to_owned())],
         );
-        let opts = RenderOpts { width: 60, color: false, group_by_repo: false, blocks: true, icons: false, detail: true };
+        let opts = RenderOpts {
+            width: 60,
+            color: false,
+            group_by_repo: false,
+            blocks: true,
+            icons: false,
+            detail: true,
+        };
         let out = render_tree(&[row], &opts);
         let lines: Vec<&str> = out.lines().collect();
         let widths: std::collections::HashSet<usize> =
@@ -1256,6 +1856,9 @@ mod tests {
         assert_eq!(widths.len(), 1, "all borders aligned: {widths:?}");
         let w = *widths.iter().next().unwrap();
         assert!(w > 59, "card widened beyond default width−1: {w}");
-        assert!(lines.iter().any(|l| l.contains(long)), "target fully visible");
+        assert!(
+            lines.iter().any(|l| l.contains(long)),
+            "target fully visible"
+        );
     }
 }

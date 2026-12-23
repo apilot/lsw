@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::parse::{
-    parse_numstat, parse_status_files, parse_status_output, parse_worktree_list, FileChange,
-    WorktreeEntry, WorktreeStatus,
+    parse_numstat, parse_status_output, parse_worktree_list, FileChange, WorktreeEntry,
+    WorktreeStatus,
 };
 
 #[derive(Debug)]
@@ -25,9 +25,22 @@ impl std::fmt::Display for LswError {
     }
 }
 
+/// Test hook: total `git` invocations through [`run`] — call-count checks.
+#[cfg(test)]
+static GIT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Snapshot of [`GIT_CALLS`]; only meaningful for deltas within one test.
+#[cfg(test)]
+pub fn git_calls() -> usize {
+    GIT_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Runs `git -C <dir> <args...>`, returns stdout; non-zero exit → `LswError::Git`.
 fn run(dir: &Path, args: &[&str]) -> Result<String, LswError> {
+    #[cfg(test)]
+    GIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -38,15 +51,21 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, LswError> {
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LswError::Git(format!("{}: {}", args.join(" "), stderr.trim())));
+        return Err(LswError::Git(format!(
+            "{}: {}",
+            args.join(" "),
+            stderr.trim()
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Returns the canonical (absolute, symlinks resolved) form of `dir`.
 pub fn canonicalize(dir: &Path) -> Result<PathBuf, LswError> {
-    dir.canonicalize()
-        .map_err(|source| LswError::Io { path: dir.to_path_buf(), source })
+    dir.canonicalize().map_err(|source| LswError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
 }
 
 /// Cheap repository check: `.git` entry exists (dir in repos, file in worktrees).
@@ -56,14 +75,17 @@ pub fn has_git(dir: &Path) -> bool {
 
 /// Lists all worktrees of the repository containing `dir`.
 pub fn list_worktrees(dir: &Path) -> Result<Vec<WorktreeEntry>, LswError> {
-    let out = run(dir, &["worktree", "list", "--porcelain"])?;
+    let out = run(dir, &["worktree", "list", "--porcelain", "-z"])?;
     Ok(parse_worktree_list(&out))
 }
 
 /// Dirty count + ahead/behind for one worktree in a single git call.
-pub fn status_of(worktree: &Path) -> Result<WorktreeStatus, LswError> {
-    let out = run(worktree, &["status", "--porcelain", "-b"])?;
-    Ok(parse_status_output(&out))
+pub fn status_of(
+    worktree: &Path,
+    detail: bool,
+) -> Result<(WorktreeStatus, Vec<FileChange>), LswError> {
+    let out = run(worktree, &["status", "--porcelain", "-b", "-z"])?;
+    Ok(parse_status_output(&out, detail))
 }
 
 /// Last commit of a worktree as `(unix_ts, subject)`; best-effort —
@@ -75,23 +97,21 @@ pub fn last_commit(worktree: &Path) -> Option<(u64, String)> {
     Some((ts.trim().parse().ok()?, subject.to_owned()))
 }
 
-/// Per-file changes of a worktree (`git status --porcelain`).
-pub fn status_files_of(worktree: &Path) -> Result<Vec<FileChange>, LswError> {
-    let out = run(worktree, &["status", "--porcelain"])?;
-    Ok(parse_status_files(&out))
-}
-
 /// Added/deleted line counts per file vs HEAD; best-effort — empty on
 /// failure (e.g. repo without commits). Binary files carry `(None, None)`.
 pub fn numstat_of(worktree: &Path) -> Vec<(String, Option<u32>, Option<u32>)> {
-    run(worktree, &["diff", "--numstat", "HEAD"])
+    run(worktree, &["diff", "--numstat", "-z", "HEAD"])
         .map(|out| parse_numstat(&out))
         .unwrap_or_default()
 }
 
-/// `origin` URL of the repository, best-effort (`None` when unset).
+/// `origin` URL of the repository, best-effort (`None` when unset). Reads
+/// the raw config value, NOT `remote get-url`: the latter ignores a linked
+/// worktree's `--worktree remote.origin.url` override, while `config`
+/// honours it — a scan group must show its own directory's origin under
+/// `extensions.worktreeConfig`.
 pub fn remote_of(repo: &Path) -> Option<String> {
-    run(repo, &["remote", "get-url", "origin"])
+    run(repo, &["config", "remote.origin.url"])
         .ok()
         .map(|url| url.trim().to_owned())
         .filter(|url| !url.is_empty())
@@ -106,7 +126,9 @@ pub fn remote_of(repo: &Path) -> Option<String> {
 /// (`d_type`) — `fs::metadata` runs only for actual symlinks. Best-effort —
 /// an unreadable directory yields an empty list, never fails the listing.
 pub fn broken_symlinks_of(worktree: &Path) -> Vec<(String, String)> {
-    let Ok(entries) = fs::read_dir(worktree) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(worktree) else {
+        return Vec::new();
+    };
     let mut broken = Vec::new();
     for entry in entries.flatten() {
         if entry.file_name() == ".git" {
@@ -118,7 +140,9 @@ pub fn broken_symlinks_of(worktree: &Path) -> Vec<(String, String)> {
         if is_symlink && fs::metadata(entry.path()).is_err() {
             // TOCTOU: the link may vanish between metadata and read_link —
             // skip rather than render a dangling arrow (`name -> `).
-            let Ok(target) = fs::read_link(entry.path()) else { continue };
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
             broken.push((
                 entry.file_name().to_string_lossy().into_owned(),
                 target.to_string_lossy().into_owned(),
@@ -134,17 +158,25 @@ pub fn broken_symlinks_of(worktree: &Path) -> Vec<(String, String)> {
 /// become `github.com/apilot/lsw`. Anything else passes through trimmed
 /// (local paths stay readable as-is).
 pub fn short_remote(url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    if let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("ssh://"))
-    {
-        return rest.strip_prefix("git@").unwrap_or(rest).to_owned();
+    let url = url.trim();
+    if let Some((_, rest)) = url.split_once("://") {
+        // Never render URI userinfo, query strings or fragments.
+        let location = rest.split(['?', '#']).next().unwrap_or_default();
+        let (authority, path) = location.split_at(location.find('/').unwrap_or(location.len()));
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        return format!(
+            "{host}{}",
+            path.trim_end_matches('/').trim_end_matches(".git")
+        );
     }
-    if let Some(rest) = url.strip_prefix("git@") {
-        return rest.replacen(':', "/", 1);
+    let url = url
+        .trim_end_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(url.trim_end_matches('/'));
+    if let Some((user, rest)) = url.split_once('@') {
+        if !user.contains('/') && rest.contains(':') {
+            return rest.replacen(':', "/", 1);
+        }
     }
     url.to_owned()
 }
@@ -164,9 +196,18 @@ mod tests {
 
     #[test]
     fn short_remote_normalizes_common_url_forms() {
-        assert_eq!(short_remote("git@github.com:apilot/lsw.git"), "github.com/apilot/lsw");
-        assert_eq!(short_remote("https://github.com/apilot/lsw.git"), "github.com/apilot/lsw");
-        assert_eq!(short_remote("http://gitlab.corp/team/proj/"), "gitlab.corp/team/proj");
+        assert_eq!(
+            short_remote("git@github.com:apilot/lsw.git"),
+            "github.com/apilot/lsw"
+        );
+        assert_eq!(
+            short_remote("https://github.com/apilot/lsw.git"),
+            "github.com/apilot/lsw"
+        );
+        assert_eq!(
+            short_remote("http://gitlab.corp/team/proj/"),
+            "gitlab.corp/team/proj"
+        );
         assert_eq!(short_remote("ssh://git@host.tld/x/y.git"), "host.tld/x/y");
         assert_eq!(short_remote("/srv/git/lsw"), "/srv/git/lsw");
     }
@@ -176,7 +217,10 @@ mod tests {
     fn broken_symlink_counted() {
         let root = tmpdir("broken");
         std::os::unix::fs::symlink("gone-target", root.join("bad")).unwrap();
-        assert_eq!(broken_symlinks_of(&root), vec![("bad".to_owned(), "gone-target".to_owned())]);
+        assert_eq!(
+            broken_symlinks_of(&root),
+            vec![("bad".to_owned(), "gone-target".to_owned())]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -203,7 +247,10 @@ mod tests {
     fn hidden_broken_symlink_counted() {
         let root = tmpdir("hidden");
         std::os::unix::fs::symlink("gone", root.join(".env")).unwrap();
-        assert_eq!(broken_symlinks_of(&root), vec![(".env".to_owned(), "gone".to_owned())]);
+        assert_eq!(
+            broken_symlinks_of(&root),
+            vec![(".env".to_owned(), "gone".to_owned())]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -227,7 +274,10 @@ mod tests {
         std::os::unix::fs::symlink("gone-a", root.join("a")).unwrap();
         assert_eq!(
             broken_symlinks_of(&root),
-            vec![("a".to_owned(), "gone-a".to_owned()), ("b".to_owned(), "gone-b".to_owned())]
+            vec![
+                ("a".to_owned(), "gone-a".to_owned()),
+                ("b".to_owned(), "gone-b".to_owned())
+            ]
         );
         fs::remove_dir_all(&root).unwrap();
     }

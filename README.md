@@ -12,11 +12,15 @@ worktree is enough.
 
 ## Why
 
-- **Read-only.** No state, no config, no daemon. It never touches your repos.
-- **Zero dependencies.** A single static binary: Rust std + the `git` you
-  already have. No libgit2, no OpenSSL, nothing to audit.
-- **Fast.** One `git worktree list` and one `git status` per worktree — that's
-  the whole I/O (`-s` adds one top-level symlink scan per worktree).
+- **Read-only.** No state, no config, no daemon. It changes no files and no
+  branches; every `git` invocation runs with `GIT_OPTIONAL_LOCKS=0`, so git
+  does not refresh the index while `lsw` reads.
+- **Zero dependencies.** One small binary: Rust std + the `git` you already
+  have. No libgit2, no OpenSSL, nothing to audit.
+- **Fast.** One `git worktree list` per repository family (cached across a
+  scan) and one `git status` per worktree. `-bp` additionally runs a
+  last-commit query per worktree and a numstat for dirty worktrees only;
+  `-s` adds one top-level symlink scan per worktree.
 - **Single purpose.** It lists. Creation, pruning and branch management are
   deliberately out of scope — `git worktree` itself does that well.
 
@@ -42,9 +46,14 @@ or build from a local checkout:
 cargo install --path .
 ```
 
-Requires: any OS with `git` in `PATH`. Rust 1.70+ to build. The install
-script downloads a release binary, verifies its sha256 and puts `lsw`
-into `~/.local/bin` (override with `LSW_PREFIX`).
+Requires: any OS with `git` in `PATH` — specifically a `git` that supports
+`worktree list --porcelain -z`. Rust 1.70+ to build. The install script
+checks OS and architecture first (Linux x86_64/aarch64 only — anything else
+is refused before any network access, with a `cargo install` hint), then
+downloads a release tarball, verifies its sha256, smoke-tests the binary
+with `--version` in a temp directory and only then installs it into
+`~/.local/bin` (override with `LSW_PREFIX`) — a failed check never touches
+an existing installation.
 
 ## Usage
 
@@ -80,9 +89,9 @@ target it points to:
 
 | Token | Meaning |
 |---|---|
-| `./repo · host/user/repo` | group/card header: folder path and the origin remote in compact form (shown when the repository has an `origin`) |
+| `./repo · host/user/repo` | group/card header: folder path and the origin remote in compact form — userinfo, query string and fragment are stripped, so credentials embedded in the URL never appear (shown when the repository has an `origin`) |
 | `· .wt/name`, `· ../name` | linked worktree directory — nested inside the repository folder / sitting beside it |
-| `*` (green) | the worktree you are currently in |
+| `*` (green) | the worktree containing your current directory; when worktrees nest, the closest one. The marker appears only when the current directory is inside the listed family — scanning a parent folder shows none |
 | `N dirty` | uncommitted changes (yellow) |
 | `clean` | no changes (green) |
 | `↑N` | ahead of upstream by N commits (cyan) |
@@ -122,6 +131,16 @@ ANSI-colored only in a TTY — safe to pipe into `grep`/`fzf`.
 - Linked worktrees are recognized: ones nested inside their repository fold
   under its header and are not listed twice; sibling worktrees sitting
   beside the repository get their own groups — nothing disappears.
+- Repository layouts handled: regular repositories, submodules (listed as
+  their own repository, not folded into the parent), `separate-git-dir`
+  checkouts, and bare repositories with their linked-worktree families.
+- Errors are quiet by default. In scan mode a broken or unreadable
+  repository is simply invisible — its diagnostic goes to stderr only with
+  `--debug`, and one bad group never stops the scan. A failed `git status`
+  on an individual worktree is never fatal, even inside a repository: the
+  remaining worktree rows are still listed. The only fatal error in
+  anchored mode is a failed `git worktree list` itself: `lsw: ...` on
+  stderr, exit 1 — you aimed at that one repository.
 - Deep scans (`-2`/`-3`) don't descend into hidden directories,
   `node_modules` or `target`; stale worktrees (their `.git` points to a
   vanished repository) are skipped too.

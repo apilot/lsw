@@ -68,6 +68,8 @@ jobs:
             lsw-*.tar.gz
             lsw-*.tar.gz.sha256
           body: |
+            Bug-fix release: no new features — safer git data collection, correct repository detection (submodules, separate-git-dir, bare families), hardened install script, CI and docs updates.
+
             Prebuilt binaries (x86_64-linux, aarch64-linux). Runtime requirement: `git` in PATH.
 
             Install: `curl -fsSL https://raw.githubusercontent.com/apilot/lsw/main/install.sh | sh`

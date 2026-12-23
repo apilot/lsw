@@ -8,6 +8,18 @@ set -eu
 
 REPO="apilot/lsw"
 
+# Prebuilt binaries exist for Linux only — refuse BEFORE any network access
+# (a macOS run would otherwise download a linux binary it cannot execute).
+case "$(uname -s)" in
+  Linux) ;;
+  *)
+    echo "lsw installer: prebuilt binaries are Linux-only (you have $(uname -s))." >&2
+    echo "Install from source instead:" >&2
+    echo "  cargo install --git https://github.com/$REPO" >&2
+    exit 1
+    ;;
+esac
+
 case "$(uname -m)" in
   x86_64) ARCH=x86_64 ;;
   aarch64|arm64) ARCH=aarch64 ;;
@@ -46,19 +58,25 @@ if [ ! -f "$TMP/lsw" ]; then
   done
 fi
 
+# Smoke-test the downloaded binary BEFORE replacing the installed one: a
+# corrupt or foreign download must never clobber a working lsw. No error
+# masking — failure aborts with the old binary untouched.
+"$TMP/lsw" --version || {
+  echo "lsw installer: downloaded binary failed '--version'; aborting, the existing installation is unchanged." >&2
+  exit 1
+}
+
 DEST="${LSW_PREFIX:-$HOME/.local/bin}"
 mkdir -p "$DEST"
 install -m 755 "$TMP/lsw" "$DEST/lsw"
 
 echo "installed: $DEST/lsw"
-"$DEST/lsw" --version 2>/dev/null || true
 case ":$PATH:" in
   *":$DEST:"*) ;;
   *) echo "note: add $DEST to your PATH to run 'lsw'" ;;
 esac
 
 # Another lsw earlier in PATH would shadow the fresh one.
-command -v lsw >/dev/null 2>&1 || true
 SHADOW=$(command -v lsw 2>/dev/null || true)
 if [ -n "$SHADOW" ] && [ "$SHADOW" != "$DEST/lsw" ]; then
   echo "note: an existing lsw was found at $SHADOW — it may shadow this one."

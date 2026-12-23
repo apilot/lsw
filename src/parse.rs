@@ -41,7 +41,7 @@ pub struct FileChange {
 pub fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     let mut entries = Vec::new();
     let mut current: Option<WorktreeEntry> = None;
-    for line in output.lines() {
+    for line in output.split('\0') {
         if let Some(path) = line.strip_prefix("worktree ") {
             if let Some(entry) = current.take() {
                 entries.push(entry);
@@ -68,47 +68,58 @@ pub fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     entries
 }
 
-/// Parses `git status --porcelain -b`: dirty file count + upstream tracking.
-pub fn parse_status_output(output: &str) -> WorktreeStatus {
-    let mut lines = output.lines();
-    let header = lines.next().unwrap_or_default();
-    let dirty_files = lines.filter(|l| !l.trim().is_empty()).count() as u32;
-    WorktreeStatus {
-        dirty_files,
-        track: parse_track(header),
+/// In porcelain v1 -z, renames and copies consume a second field (source).
+pub fn parse_status_output(output: &str, detail: bool) -> (WorktreeStatus, Vec<FileChange>) {
+    let mut fields = output.split_terminator('\0');
+    let track = parse_track(fields.next().unwrap_or_default());
+    let mut dirty_files = 0;
+    let mut files = Vec::new();
+    while let Some(record) = fields.next() {
+        let Some(path) = record.get(3..) else {
+            continue;
+        };
+        let x = record.as_bytes()[0] as char;
+        let y = record.as_bytes()[1] as char;
+        let source = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            fields.next()
+        } else {
+            None
+        };
+        dirty_files += 1;
+        if detail {
+            files.push(FileChange {
+                x,
+                y,
+                path: match source {
+                    Some(old) => format!("{old} -> {path}"),
+                    None => path.to_owned(),
+                },
+            });
+        }
     }
+    (WorktreeStatus { dirty_files, track }, files)
 }
 
-/// Parses `git status --porcelain` (no header) into per-file changes.
-pub fn parse_status_files(output: &str) -> Vec<FileChange> {
-    output
-        .lines()
-        .filter(|l| !l.starts_with("## ") && l.len() >= 4)
-        .map(|l| FileChange {
-            x: l.as_bytes()[0] as char,
-            y: l.as_bytes()[1] as char,
-            path: l[3..].to_owned(),
-        })
-        .collect()
-}
-
-/// Parses `git diff --numstat HEAD`: `added<TAB>deleted<TAB>path`;
-/// `-` (binary) → `None`. Rename paths `a => b` normalize to `a -> b`
-/// to match `git status` rename notation.
+/// A rename in --numstat -z has an empty path followed by old and new names.
 pub fn parse_numstat(output: &str) -> Vec<(String, Option<u32>, Option<u32>)> {
-    output
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.splitn(3, '\t');
-            let added = it.next()?.parse().ok();
-            let deleted = it.next()?.parse().ok();
-            let path = it.next()?;
-            // Rename notation `{a => b}` / `dir/{a => b}/c` → `a -> b` style,
-            // matching `git status` (braces in real paths are vanishingly rare).
-            let path = path.replace(['{', '}'], "").replace(" => ", " -> ");
-            Some((path, added, deleted))
-        })
-        .collect()
+    let mut fields = output.split_terminator('\0');
+    let mut counts = Vec::new();
+    while let Some(record) = fields.next() {
+        let mut parts = record.splitn(3, '\t');
+        let added = parts.next().and_then(|v| v.parse().ok());
+        let deleted = parts.next().and_then(|v| v.parse().ok());
+        let Some(name) = parts.next() else { continue };
+        let path = if name.is_empty() {
+            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            format!("{old} -> {new}")
+        } else {
+            name.to_owned()
+        };
+        counts.push((path, added, deleted));
+    }
+    counts
 }
 
 /// Extracts `[ahead N, behind M]` (any subset) or `[gone]` from a status header.
@@ -144,20 +155,26 @@ fn parse_track(header: &str) -> Option<TrackInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn summary(out: &str) -> WorktreeStatus {
+        parse_status_output(out, false).0
+    }
+    fn changes(out: &str) -> Vec<FileChange> {
+        parse_status_output(out, true).1
+    }
 
     #[test]
     fn track_in_sync_upstream_has_no_bracket() {
         // `## main...origin/main` (in sync, no [..] markers) still means
         // upstream EXISTS — not "no upstream".
-        let s = parse_status_output("## main...origin/main\n");
+        let s = summary("## main...origin/main\0");
         let t = s.track.expect("upstream must be detected from ...");
         assert_eq!((t.ahead, t.behind, t.gone), (0, 0, false));
     }
 
     #[test]
     fn track_header_without_upstream_is_none() {
-        assert!(parse_status_output("## main\n").track.is_none());
-        assert!(parse_status_output("## HEAD (no branch)\n").track.is_none());
+        assert!(summary("## main\0").track.is_none());
+        assert!(summary("## HEAD (no branch)\0").track.is_none());
     }
 
     #[test]
@@ -172,10 +189,18 @@ HEAD def456
 branch refs/heads/feature/auth
 ";
         assert_eq!(
-            parse_worktree_list(out),
+            parse_worktree_list(&out.replace('\n', "\0")),
             vec![
-                WorktreeEntry { path: PathBuf::from("/repo/main"), branch: Some("main".into()), bare: false },
-                WorktreeEntry { path: PathBuf::from("/repo/.wt/feature"), branch: Some("feature/auth".into()), bare: false },
+                WorktreeEntry {
+                    path: PathBuf::from("/repo/main"),
+                    branch: Some("main".into()),
+                    bare: false
+                },
+                WorktreeEntry {
+                    path: PathBuf::from("/repo/.wt/feature"),
+                    branch: Some("feature/auth".into()),
+                    bare: false
+                },
             ]
         );
     }
@@ -191,7 +216,7 @@ worktree /repo/main
 HEAD 000000
 branch refs/heads/main
 ";
-        let parsed = parse_worktree_list(out);
+        let parsed = parse_worktree_list(&out.replace('\n', "\0"));
         assert_eq!(parsed[0].branch, None);
         assert_eq!(parsed[1].branch, Some("main".into()));
     }
@@ -206,7 +231,7 @@ worktree /repo/.wt/x
 HEAD abc123
 branch refs/heads/x
 ";
-        let parsed = parse_worktree_list(out);
+        let parsed = parse_worktree_list(&out.replace('\n', "\0"));
         assert!(parsed[0].bare);
         assert!(!parsed[1].bare);
     }
@@ -219,43 +244,58 @@ branch refs/heads/x
     #[test]
     fn status_clean_no_upstream() {
         assert_eq!(
-            parse_status_output("## main\n"),
-            WorktreeStatus { dirty_files: 0, track: None }
+            summary("## main\0"),
+            WorktreeStatus {
+                dirty_files: 0,
+                track: None
+            }
         );
     }
 
     #[test]
     fn status_dirty_ahead_behind() {
-        let out = "## feat...origin/feat [ahead 1, behind 2]\n M a.txt\n?? b.txt\n";
+        let out = "## feat...origin/feat [ahead 1, behind 2]\0 M a.txt\0?? b.txt\0";
         assert_eq!(
-            parse_status_output(out),
+            summary(out),
             WorktreeStatus {
                 dirty_files: 2,
-                track: Some(TrackInfo { ahead: 1, behind: 2, gone: false }),
+                track: Some(TrackInfo {
+                    ahead: 1,
+                    behind: 2,
+                    gone: false
+                }),
             }
         );
     }
 
     #[test]
     fn status_ahead_only() {
-        let out = "## feat...origin/feat [ahead 3]\n";
+        let out = "## feat...origin/feat [ahead 3]\0";
         assert_eq!(
-            parse_status_output(out),
+            summary(out),
             WorktreeStatus {
                 dirty_files: 0,
-                track: Some(TrackInfo { ahead: 3, behind: 0, gone: false }),
+                track: Some(TrackInfo {
+                    ahead: 3,
+                    behind: 0,
+                    gone: false
+                }),
             }
         );
     }
 
     #[test]
     fn status_upstream_gone() {
-        let out = "## feat...origin/feat [gone]\n M a.txt\n";
+        let out = "## feat...origin/feat [gone]\0 M a.txt\0";
         assert_eq!(
-            parse_status_output(out),
+            summary(out),
             WorktreeStatus {
                 dirty_files: 1,
-                track: Some(TrackInfo { ahead: 0, behind: 0, gone: true }),
+                track: Some(TrackInfo {
+                    ahead: 0,
+                    behind: 0,
+                    gone: true
+                }),
             }
         );
     }
@@ -263,38 +303,58 @@ branch refs/heads/x
     #[test]
     fn status_detached_header() {
         assert_eq!(
-            parse_status_output("## HEAD (no branch)\n"),
-            WorktreeStatus { dirty_files: 0, track: None }
+            summary("## HEAD (no branch)\0"),
+            WorktreeStatus {
+                dirty_files: 0,
+                track: None
+            }
         );
     }
 
     #[test]
     fn status_empty_output() {
-        assert_eq!(parse_status_output(""), WorktreeStatus::default());
+        assert_eq!(summary(""), WorktreeStatus::default());
     }
 
     #[test]
     fn status_files_mixed_changes() {
-        let out = "## main\n M src/a.rs\n?? b.txt\nR  old.rs -> new.rs\n";
+        let out = "## main\0 M src/a.rs\0?? b.txt\0R  new.rs\0old.rs\0";
         assert_eq!(
-            parse_status_files(out),
+            changes(out),
             vec![
-                FileChange { x: ' ', y: 'M', path: "src/a.rs".into() },
-                FileChange { x: '?', y: '?', path: "b.txt".into() },
-                FileChange { x: 'R', y: ' ', path: "old.rs -> new.rs".into() },
+                FileChange {
+                    x: ' ',
+                    y: 'M',
+                    path: "src/a.rs".into()
+                },
+                FileChange {
+                    x: '?',
+                    y: '?',
+                    path: "b.txt".into()
+                },
+                FileChange {
+                    x: 'R',
+                    y: ' ',
+                    path: "old.rs -> new.rs".into()
+                },
             ]
         );
     }
 
     #[test]
     fn status_files_skips_header_and_garbage() {
-        assert!(parse_status_files("## main\n").is_empty());
-        assert!(parse_status_files("## main\nxy\n").is_empty());
+        assert!(changes("## main\0").is_empty());
+        assert!(changes("## main\0xy\0").is_empty());
     }
 
     #[test]
     fn numstat_counts_binary_and_rename() {
-        let out = "12\t3\tsrc/a.rs\n-\t-\timg.png\n5\t7\t{old.rs => new.rs}\n";
+        // concat! instead of `\05`: octal-looking escapes fail clippy
+        // `-D warnings`; the byte stream is unchanged.
+        let out = concat!(
+            "12\t3\tsrc/a.rs\0-\t-\timg.png\0",
+            "5\t7\t\0old.rs\0new.rs\0"
+        );
         assert_eq!(
             parse_numstat(out),
             vec![

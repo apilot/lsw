@@ -17,6 +17,7 @@ mod git;
 mod parse;
 mod render;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
@@ -134,7 +135,14 @@ fn run(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        (vec![Hit { path: anchor, label }], Vec::new(), true)
+        (
+            vec![Hit {
+                path: anchor,
+                label,
+            }],
+            Vec::new(),
+            true,
+        )
     } else {
         let (repos, skipped) = scan_repos(&dir, depth)?;
         (repos, skipped, false)
@@ -146,13 +154,37 @@ fn run(
 
     let mut rows = Vec::new();
     let mut errors = Vec::new();
-    for Hit { path: repo, label: name } in &repos {
-        let remote = git::remote_of(repo).map(|url| git::short_remote(&url));
+    let mut families: FamilyCache = HashMap::new();
+    for Hit {
+        path: repo,
+        label: name,
+    } in &repos
+    {
+        // Origin source differs by mode. Anchored (inside a repo) the whole
+        // family shares one remote — with `extensions.worktreeConfig` a
+        // linked worktree may carry its own `--worktree remote.origin.url`,
+        // so ask the MAIN worktree (see main_worktree), never the hit dir.
+        // A scan group stands for its own directory and shows ITS origin:
+        // with worktreeConfig that is the per-worktree override, and the
+        // family main's remote would be wrong for the group.
+        let remote = if anchored {
+            let family = family_entries(repo, &mut families)?; // anchored: fatal
+            git::remote_of(&main_worktree(&family, repo)).map(|url| git::short_remote(&url))
+        } else {
+            git::remote_of(repo).map(|url| git::short_remote(&url))
+        };
         // Anchored run: the whole worktree family; scan: own subtree only.
         let scope = if anchored { None } else { Some(repo.as_path()) };
-        match collect_repo_rows(repo, scope, &current_dir, home.as_deref(), blocks && print_files, symlinks)
-        {
-            Ok(mut repo_rows) => {
+        match collect_repo_rows(
+            repo,
+            scope,
+            &current_dir,
+            home.as_deref(),
+            blocks && print_files,
+            symlinks,
+            &mut families,
+        ) {
+            Ok((mut repo_rows, row_errors)) => {
                 // Name + origin in BOTH modes: scan mode → group header,
                 // single mode → card label (`./name` instead of bare `./`).
                 for row in &mut repo_rows {
@@ -160,8 +192,14 @@ fn run(
                     row.remote = remote.clone();
                 }
                 rows.append(&mut repo_rows);
+                errors.extend(row_errors);
             }
-            Err(e) => errors.push(format!("{name}: {e}")),
+            // One broken group must not kill the whole folder scan: the
+            // diagnostic surfaces with --debug and the remaining groups
+            // carry on. An anchored run stays fatal — the user aimed at
+            // this one repository.
+            Err(e) if !anchored => errors.push(format!("{name}: {e}")),
+            Err(e) => return Err(e),
         }
     }
     if debug {
@@ -174,8 +212,15 @@ fn run(
     }
     if repos.is_empty() {
         // Friendly empty state: what happened, where, and what to try next.
-        let levels = if depth == 1 { "1 level".to_owned() } else { format!("{depth} levels") };
-        eprintln!("no git repositories found in {} (scanned {levels})", dir.display());
+        let levels = if depth == 1 {
+            "1 level".to_owned()
+        } else {
+            format!("{depth} levels")
+        };
+        eprintln!(
+            "no git repositories found in {} (scanned {levels})",
+            dir.display()
+        );
         if !skipped.is_empty() {
             let n = skipped.len();
             eprintln!(
@@ -184,7 +229,8 @@ fn run(
             );
         }
         return Ok(());
-    }    let color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+    }
+    let color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
     if rows.is_empty() {
         // Repositories were found, but none of them could be read — say so.
         let n = repos.len();
@@ -254,7 +300,7 @@ pub struct Hit {
 /// not be read (permissions): unreadable dirs never abort the scan. An empty
 /// result is `Ok` too — the caller turns it into a friendly notice.
 fn scan_repos(root: &Path, depth: usize) -> Result<(Vec<Hit>, Vec<String>), LswError> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new(); // (dir, real root)
     let mut skipped: Vec<String> = Vec::new();
     let mut frontier = vec![root.to_path_buf()];
     for level in 1..=depth {
@@ -263,19 +309,28 @@ fn scan_repos(root: &Path, depth: usize) -> Result<(Vec<Hit>, Vec<String>), LswE
             let children = match fs::read_dir(dir) {
                 Ok(c) => c,
                 Err(e) if dir == root => {
-                    return Err(LswError::Io { path: dir.clone(), source: e });
+                    return Err(LswError::Io {
+                        path: dir.clone(),
+                        source: e,
+                    });
                 }
                 Err(e) => {
                     skipped.push(format!("{}: {e}", dir.display()));
                     continue;
                 }
             };
-            let mut paths: Vec<PathBuf> =
-                children.flatten().map(|c| c.path()).filter(|p| p.is_dir()).collect();
+            let mut paths: Vec<PathBuf> = children
+                .flatten()
+                .map(|c| c.path())
+                .filter(|p| p.is_dir())
+                .collect();
             paths.sort();
             for p in paths {
-                if git::has_git(&p) && !stale_worktree(&p) {
-                    candidates.push(p.clone());
+                // real_root doubles as the repository check: an empty `.git`
+                // (no HEAD) or a stale worktree (vanished gitdir) yields
+                // None — silently skipped, no group, no per-dir error.
+                if let Some(real) = real_root(&p) {
+                    candidates.push((p.clone(), real));
                 }
                 if level < depth && descend_ok(&p) {
                     descend.push(p);
@@ -288,24 +343,25 @@ fn scan_repos(root: &Path, depth: usize) -> Result<(Vec<Hit>, Vec<String>), LswE
     let mut hits: Vec<Hit> = Vec::new();
     let mut emitted: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut listed_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for path in candidates {
+    for (path, real) in candidates {
         let key = path.canonicalize().unwrap_or_else(|_| path.clone());
         if !emitted.insert(key.clone()) {
             continue;
         }
-        if let Some(real) = real_root(&path) {
-            if real.starts_with(root) {
-                if real == key {
-                    // The repository root itself, now listed: deeper worktree
-                    // dirs resolving to it become duplicates.
-                    listed_roots.insert(real);
-                } else if listed_roots.contains(&real) && key.starts_with(&real) {
-                    continue; // nested worktree of an already-listed repo
-                }
+        if real.starts_with(root) {
+            if real == key {
+                // The repository root itself, now listed: deeper worktree
+                // dirs resolving to it become duplicates.
+                listed_roots.insert(real);
+            } else if listed_roots.contains(&real) && key.starts_with(&real) {
+                continue; // nested worktree of an already-listed repo
             }
         }
-        let label =
-            path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        let label = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
         hits.push(Hit { path, label });
     }
     Ok((hits, skipped))
@@ -314,55 +370,163 @@ fn scan_repos(root: &Path, depth: usize) -> Result<(Vec<Hit>, Vec<String>), LswE
 /// May the scan descend into this directory (deeper levels only)?
 fn descend_ok(p: &Path) -> bool {
     match p.file_name().and_then(|n| n.to_str()) {
-        Some(name) => {
-            !name.starts_with('.') && name != "node_modules" && name != "target"
-        }
+        Some(name) => !name.starts_with('.') && name != "node_modules" && name != "target",
         None => false,
     }
 }
 
-/// Real repository root behind a `.git` entry: the dir itself for a `.git`
-/// directory, the main repo for a linked worktree's `.git` FILE
-/// (`gitdir: <repo>/.git/worktrees/<name>`). Canonicalized; `None` when
-/// unknowable — the dir then acts as a repository of its own.
+/// Real repository root behind a `.git` entry. `.git` directory → the dir
+/// itself, but only with a `HEAD` inside: an empty `.git` (a stale leftover
+/// like `/tmp/.git`) is NOT a repository. `.git` file (`gitdir: <target>`)
+/// is classified by the gitdir's shape — the gitdir's own `HEAD` must exist
+/// in every case (a vanished gitdir means a stale worktree):
+/// - the gitdir carries a `commondir` file → it is a linked-worktree gitdir;
+///   git's authoritative family anchor resolves to the common gitdir, whose
+///   shape names the root: `<main>/.git` → the main worktree is its parent,
+///   anything else (a bare repo like `<x>/proj.git`) IS the root itself;
+/// - anything else → submodule (`/.git/modules/`) or separate-git-dir
+///   (`gitdir: <path>`): the dir holding this `.git` file is its own
+///   repository root, its storage just lives elsewhere.
+///
+/// Canonicalized; `None` when no repository lives here — the dir then is
+/// neither an anchor nor a scan candidate.
 fn real_root(dir: &Path) -> Option<PathBuf> {
     let dot = dir.join(".git");
     if fs::metadata(&dot).ok()?.is_dir() {
+        if !dot.join("HEAD").exists() {
+            return None;
+        }
         return dir.canonicalize().ok();
     }
     let content = fs::read_to_string(&dot).ok()?;
     let target = content.strip_prefix("gitdir:")?.trim();
-    let gitdir =
-        if Path::new(target).is_absolute() { PathBuf::from(target) } else { dir.join(target) };
-    let s = gitdir.to_string_lossy();
-    let idx = s.rfind("/.git/worktrees/")?;
-    let root = PathBuf::from(&s[..idx]);
-    root.canonicalize().ok()
+    let gitdir = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        dir.join(target)
+    };
+    if !gitdir.join("HEAD").exists() {
+        return None;
+    }
+    // commondir is git's own family link — path shapes cannot be trusted
+    // (`/home/u/worktrees/proj.git/worktrees/wt1` nests under an unrelated
+    // `worktrees` dir; only commondir knows the family anchor).
+    if let Ok(rel) = fs::read_to_string(gitdir.join("commondir")) {
+        let rel = rel.trim();
+        let common = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            gitdir.join(rel)
+        };
+        let Ok(common) = common.canonicalize() else {
+            return dir.canonicalize().ok();
+        };
+        // `<main>/.git` → the main worktree is the parent dir; a bare repo
+        // (`proj.git`, HEAD+objects+refs directly inside) is the root itself.
+        let root = if common.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            common.parent()?.to_path_buf()
+        } else {
+            common
+        };
+        return Some(root);
+    }
+    // Submodule or separate-git-dir: the dir itself.
+    dir.canonicalize().ok()
 }
 
 /// Anchor for inside-repo mode: the root of the repository containing
 /// `dir` — climbing up from any subdirectory; a linked worktree resolves
-/// to its main repo (`real_root`). `None` → not inside a repo → the
-/// caller falls back to scanning. Mirrors `git worktree list`, which
-/// works from anywhere inside the repository.
+/// to its main repo (`real_root`). A bare repository has no `.git` entry —
+/// the dir itself IS the gitdir (`HEAD` + `objects` + `refs`), so standing
+/// inside it anchors the bare root and shows the whole bare+linked family.
+/// `None` → not inside a repo → the caller falls back to scanning. Mirrors
+/// `git worktree list`, which works from anywhere inside the repository.
 fn anchor_root(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().find_map(real_root)
+    dir.ancestors()
+        .find_map(real_root)
+        .or_else(|| bare_gitdir(dir).then(|| dir.canonicalize().ok()).flatten())
 }
 
-/// Linked worktree whose gitdir target is gone (the repo was moved or
-/// deleted): every git command would fail here, so the scan silently skips
-/// the directory instead of erroring per worktree.
-fn stale_worktree(dir: &Path) -> bool {
-    let dot = dir.join(".git");
-    let Ok(meta) = fs::metadata(&dot) else { return false };
-    if meta.is_dir() {
+/// Bare-repo gitdir layout check: a directory that directly carries
+/// `HEAD`, `objects` and `refs` (only reached for dirs WITHOUT a `.git`
+/// entry — a normal repo's `.git` dir is handled by `real_root` first).
+fn bare_gitdir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Detached-gitdir layouts where `git worktree list` reports the GITDIR
+/// path as the MAIN worktree row instead of the working dir: plain
+/// `--separate-git-dir` repos AND submodules (`<super>/.git/modules/<name>`
+/// reports the module gitdir). Common shape: the `.git` FILE's gitdir has
+/// `HEAD`, carries no `commondir` link, and matches what git itself listed
+/// as the main row (`entries[0]`) — trusting git's answer, not the path
+/// shape: a gitdir under a dir coincidentally named `worktrees` (or any
+/// other layout) must not be classified by string heuristics.
+fn main_row_reports_gitdir(repo: &Path, entries: &[parse::WorktreeEntry]) -> bool {
+    let Ok(content) = fs::read_to_string(repo.join(".git")) else {
+        return false;
+    };
+    let Some(target) = content.strip_prefix("gitdir:").map(str::trim) else {
+        return false;
+    };
+    let gitdir = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        repo.join(target)
+    };
+    if !gitdir.join("HEAD").exists() || gitdir.join("commondir").exists() {
         return false;
     }
-    let Ok(content) = fs::read_to_string(&dot) else { return false };
-    let Some(target) = content.strip_prefix("gitdir:").map(str::trim) else { return false };
-    let gitdir =
-        if Path::new(target).is_absolute() { PathBuf::from(target) } else { dir.join(target) };
-    !gitdir.exists()
+    let Ok(gitdir) = gitdir.canonicalize() else {
+        return false;
+    };
+    entries
+        .first()
+        .is_some_and(|e| e.path.canonicalize().map(|p| p == gitdir).unwrap_or(false))
+}
+
+/// `git worktree list` results per canonical family root: a folder scan can
+/// reach one family through several hit dirs (a repo AND its worktrees), so
+/// the whole run must ask git for the family listing only ONCE.
+type FamilyCache = HashMap<PathBuf, std::sync::Arc<Vec<parse::WorktreeEntry>>>;
+
+/// Cache key for a family's `worktree list`: the canonical FAMILY root —
+/// the resolved main repo for classic layouts, the bare root for bare
+/// families — NOT the hit dir itself: a folder scan reaches one family
+/// through several hit dirs (`./repo`, `./side-a`, `./side-b`), and only a
+/// shared key collapses them into one git invocation.
+fn family_root(dir: &Path) -> PathBuf {
+    real_root(dir)
+        .or_else(|| bare_gitdir(dir).then(|| dir.canonicalize().ok()).flatten())
+        .unwrap_or_else(|| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+/// The family's worktree listing for `repo`, loading through `families` on
+/// first touch and serving later hits from the cache (keyed by the family
+/// root, so `./repo` and `./sibling-wt` of one family share the entry).
+fn family_entries(
+    repo: &Path,
+    families: &mut FamilyCache,
+) -> Result<std::sync::Arc<Vec<parse::WorktreeEntry>>, LswError> {
+    let key = family_root(repo);
+    if let Some(entries) = families.get(&key) {
+        return Ok(entries.clone());
+    }
+    let entries = std::sync::Arc::new(git::list_worktrees(repo)?);
+    families.insert(key, entries.clone());
+    Ok(entries)
+}
+
+/// The path to run family-wide queries against: the main worktree (first
+/// `worktree list` entry). Used in the ANCHORED mode only — a folder scan
+/// asks each group's own dir for its origin (see run). Falls back to the
+/// hit dir when the main entry is unusable (e.g. its dir vanished).
+fn main_worktree(family: &[parse::WorktreeEntry], repo: &Path) -> PathBuf {
+    family
+        .first()
+        .filter(|e| e.bare || git::has_git(&e.path))
+        .map(|e| e.path.clone())
+        .unwrap_or_else(|| repo.to_path_buf())
 }
 
 /// All worktree rows of one repository. `scope` bounds the listing to the
@@ -373,6 +537,11 @@ fn stale_worktree(dir: &Path) -> bool {
 /// what git itself answers from anywhere inside the repository.
 /// `detail` (`-bp`) fills `last` and the per-file dirty breakdown;
 /// `symlinks` (`-s`) counts broken top-level symlinks per non-bare entry.
+/// Returns the rows plus per-worktree diagnostics: a worktree whose status
+/// fails (vanished gitdir, unreadable dir) emits a diagnostic and shows NO
+/// row — a default status would lie ("clean") about an unreadable worktree.
+/// Whole-repo failures (the `git worktree list` call itself) stay fatal via
+/// `Err`.
 fn collect_repo_rows(
     repo: &Path,
     scope: Option<&Path>,
@@ -380,30 +549,72 @@ fn collect_repo_rows(
     home: Option<&Path>,
     detail: bool,
     symlinks: bool,
-) -> Result<Vec<render::Row>, LswError> {
-    let entries = git::list_worktrees(repo)?;
+    families: &mut FamilyCache,
+) -> Result<(Vec<render::Row>, Vec<String>), LswError> {
+    let cached = family_entries(repo, families)?;
+    // `git worktree list` for a `--separate-git-dir` repo reports the GITDIR
+    // path (a bare gitdir — no `.git` entry inside) as its MAIN worktree row.
+    // Re-point that one row at this group's dir so it survives the scan
+    // subtree filter and the `*` marker lands where the user stands — and
+    // ONLY that row, ONLY for the confirmed separate-git-dir shape: sibling
+    // rows without a `.git` entry (pruned / moved worktrees) must keep their
+    // recorded path, so a failed status keeps the row hidden instead of
+    // being resurrected at the repo's place.
+    let mut entries: Vec<parse::WorktreeEntry> = cached.iter().cloned().collect();
+    if main_row_reports_gitdir(repo, &entries) {
+        if let Some(main) = entries.first_mut() {
+            if !main.bare && !git::has_git(&main.path) {
+                main.path = repo.to_path_buf();
+            }
+        }
+    }
+    // The `*` marker goes to the INNERMOST worktree containing the current
+    // directory: plain equality leaves every subdirectory unmarked, and
+    // among nested candidates (repo ⊃ worktree) the deepest path wins.
+    let current_wt: Option<PathBuf> = entries
+        .iter()
+        .filter_map(|e| e.path.canonicalize().ok())
+        .filter(|p| current_dir.starts_with(p))
+        .max_by_key(|p| p.as_os_str().len());
     let mut rows = Vec::with_capacity(entries.len());
+    let mut errors = Vec::new();
     for entry in &entries {
         if let Some(scope) = scope {
             if entry.path != scope && !entry.path.starts_with(scope) {
                 continue;
             }
         }
-        let status = if entry.bare {
-            WorktreeStatus::default()
+        // ONE `git status -b -z` per worktree: dirty count + upstream for
+        // every mode, the per-file list only when `detail` (parse skips it
+        // otherwise). Bare entries have no status of their own. A failing
+        // worktree (vanished gitdir, unreadable dir) shows NO row — a
+        // default status would lie ("clean"); the diagnostic reaches the
+        // user via `--debug`.
+        let probed = if entry.bare {
+            Ok((WorktreeStatus::default(), Vec::new()))
         } else {
-            git::status_of(&entry.path)?
+            git::status_of(&entry.path, detail)
+        };
+        let (status, files) = match probed {
+            Ok(pair) => pair,
+            Err(e) => {
+                errors.push(format!("{}: {e}", entry.path.display()));
+                continue;
+            }
         };
         let current = entry
             .path
             .canonicalize()
-            .map(|p| p == current_dir)
+            .map(|p| current_wt.as_deref() == Some(p.as_path()))
             .unwrap_or(false);
         // `-s`: top-level broken-symlink scan, only for real worktrees —
         // bare entries have no root to scan; empty keeps default runs
         // unchanged. One call feeds both the count and the name list.
-        let broken_list =
-            if symlinks && !entry.bare { git::broken_symlinks_of(&entry.path) } else { Vec::new() };
+        let broken_list = if symlinks && !entry.bare {
+            git::broken_symlinks_of(&entry.path)
+        } else {
+            Vec::new()
+        };
         let mut row = render::build_row(entry, &status, current, repo, home, None, broken_list);
         if detail && !entry.bare {
             row.last = git::last_commit(&entry.path).map(|(ts, subject)| {
@@ -411,27 +622,38 @@ fn collect_repo_rows(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(ts);
-                render::Last { age: render::format_age(now.saturating_sub(ts)), subject }
+                render::Last {
+                    age: render::format_age(now.saturating_sub(ts)),
+                    subject,
+                }
             });
             if status.dirty_files > 0 {
+                // numstat keys match the parsed status paths verbatim —
+                // renames arrive as `old -> new` in both (-z, no quoting).
                 let numstat: std::collections::HashMap<_, _> = git::numstat_of(&entry.path)
                     .into_iter()
                     .map(|(p, a, d)| (p, (a, d)))
                     .collect();
-                row.files = git::status_files_of(&entry.path)?
+                row.files = files
                     .into_iter()
                     .map(|c| {
                         let letters: String = [c.x, c.y].iter().collect::<String>();
                         let letters = letters.trim_end().to_owned();
-                        let (added, deleted) = numstat.get(&c.path).copied().unwrap_or((None, None));
-                        render::FileLine { letters, path: c.path, added, deleted }
+                        let (added, deleted) =
+                            numstat.get(&c.path).copied().unwrap_or((None, None));
+                        render::FileLine {
+                            letters,
+                            path: c.path,
+                            added,
+                            deleted,
+                        }
                     })
                     .collect();
             }
         }
         rows.push(row);
     }
-    Ok(rows)
+    Ok((rows, errors))
 }
 
 /// `$HOME` (unix) or `%USERPROFILE%` (windows).
@@ -453,13 +675,23 @@ mod tests {
     }
 
     fn mkrepo(p: &Path) {
+        // HEAD is what makes a `.git` directory a repository — an empty one
+        // is a stale leftover (see real_root) and must never be an anchor.
         fs::create_dir_all(p.join(".git")).unwrap();
+        fs::write(p.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     }
 
     fn mkworktree(p: &Path, real_root: &Path) {
-        // Realistic worktree: the gitdir target must exist, else the scan
-        // would classify it as stale.
+        // Realistic worktree: the gitdir target must exist WITH its HEAD,
+        // else real_root rejects the directory (stale or fake); commondir
+        // is the authoritative family link git writes for linked worktrees.
         fs::create_dir_all(real_root.join(".git/worktrees/x")).unwrap();
+        fs::write(
+            real_root.join(".git/worktrees/x/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        fs::write(real_root.join(".git/worktrees/x/commondir"), "../..\n").unwrap();
         fs::create_dir_all(p).unwrap();
         fs::write(
             p.join(".git"),
@@ -468,8 +700,34 @@ mod tests {
         .unwrap();
     }
 
+    /// Minimal bare-repo layout (no real git): a directory carrying
+    /// `HEAD` + `objects` + `refs` IS a gitdir for anchor purposes.
+    fn mkbare(p: &Path) {
+        fs::create_dir_all(p.join("objects")).unwrap();
+        fs::create_dir_all(p.join("refs")).unwrap();
+        fs::write(p.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    /// Linked worktree of a bare repo: `.git` file → `<bare>/worktrees/x`.
+    fn mkbare_worktree(p: &Path, bare: &Path) {
+        fs::create_dir_all(bare.join("worktrees/x")).unwrap();
+        fs::write(bare.join("worktrees/x/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(bare.join("worktrees/x/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(p).unwrap();
+        fs::write(
+            p.join(".git"),
+            format!("gitdir: {}\n", bare.join("worktrees/x").display()),
+        )
+        .unwrap();
+    }
+
     fn labels(root: &Path, depth: usize) -> Vec<String> {
-        scan_repos(root, depth).unwrap().0.into_iter().map(|h| h.label).collect()
+        scan_repos(root, depth)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.label)
+            .collect()
     }
 
     fn args_of(xs: &[&str]) -> Vec<String> {
@@ -529,6 +787,9 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    // Permission-based skip relies on unix mode bits; the read_dir guard
+    // below makes it a no-op as root, so unix-only is safe and portable.
+    #[cfg(unix)]
     #[test]
     fn scan_unreadable_dir_is_skipped_not_fatal() {
         let root = tmpdir("perm");
@@ -650,10 +911,19 @@ mod tests {
         mkrepo(&root.join("real"));
         let wt = root.join("wt");
         mkworktree(&wt, &root.join("real"));
-        assert_eq!(real_root(&wt), Some(root.join("real").canonicalize().unwrap()));
-        assert_eq!(real_root(&root.join("real")), Some(root.join("real").canonicalize().unwrap()));
+        assert_eq!(
+            real_root(&wt),
+            Some(root.join("real").canonicalize().unwrap())
+        );
+        assert_eq!(
+            real_root(&root.join("real")),
+            Some(root.join("real").canonicalize().unwrap())
+        );
         fs::write(wt.join(".git"), "gitdir: ../real/.git/worktrees/x\n").unwrap();
-        assert_eq!(real_root(&wt), Some(root.join("real").canonicalize().unwrap()));
+        assert_eq!(
+            real_root(&wt),
+            Some(root.join("real").canonicalize().unwrap())
+        );
         fs::write(wt.join(".git"), "gitdir: /somewhere/.git/modules/sub\n").unwrap();
         assert_eq!(real_root(&wt), None);
         fs::remove_dir_all(&root).unwrap();
@@ -666,7 +936,10 @@ mod tests {
         mkrepo(&root.join("crm"));
         let sub = root.join("crm/docs/tasks");
         fs::create_dir_all(&sub).unwrap();
-        assert_eq!(anchor_root(&sub), Some(root.join("crm").canonicalize().unwrap()));
+        assert_eq!(
+            anchor_root(&sub),
+            Some(root.join("crm").canonicalize().unwrap())
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -677,7 +950,10 @@ mod tests {
         mkrepo(&root.join("crm"));
         let wt = root.join("crm/.wt/fix-1");
         mkworktree(&wt, &root.join("crm"));
-        assert_eq!(anchor_root(&wt), Some(root.join("crm").canonicalize().unwrap()));
+        assert_eq!(
+            anchor_root(&wt),
+            Some(root.join("crm").canonicalize().unwrap())
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -688,8 +964,125 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn real_root_rejects_empty_git_dir() {
+        // The /tmp/.git pathology: an EMPTY `.git` directory (no HEAD) is a
+        // leftover, not a repository — neither anchor nor scan candidate.
+        let root = tmpdir("empty-git");
+        fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(real_root(&root), None);
+        assert_eq!(anchor_root(&root), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn anchor_skips_ancestor_with_empty_git_dir() {
+        // A plain dir with a hostile empty `.git` above the cwd must not
+        // capture the anchor: the climb simply passes through.
+        let root = tmpdir("hostile-anc");
+        fs::create_dir(root.join(".git")).unwrap();
+        let deep = root.join("plain/deep");
+        fs::create_dir_all(&deep).unwrap();
+        assert_eq!(anchor_root(&deep), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn real_root_submodule_gitdir_is_own_root() {
+        // Submodule: `.git` file → `<super>/.git/modules/<name>`; the dir
+        // holding the `.git` file is its OWN repository root.
+        let root = tmpdir("submod");
+        let parent = root.join("super");
+        fs::create_dir_all(parent.join(".git/modules/module")).unwrap();
+        fs::write(parent.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            parent.join(".git/modules/module/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        let module = parent.join("module");
+        fs::create_dir(&module).unwrap();
+        fs::write(module.join(".git"), "gitdir: ../.git/modules/module\n").unwrap();
+        let module = module.canonicalize().unwrap();
+        assert_eq!(real_root(&module), Some(module.clone()));
+        assert_eq!(anchor_root(&module), Some(module.clone()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn real_root_separate_git_dir_is_own_root() {
+        // `git init --separate-git-dir=admin dir`: the `.git` file points to
+        // a gitdir with no worktree/modules pattern — the dir itself is the
+        // repository root.
+        let root = tmpdir("sep");
+        let admin = root.join("admin");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let dir = root.join("separate");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        assert_eq!(real_root(&dir), Some(dir.clone()));
+        assert_eq!(anchor_root(&dir), Some(dir.clone()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn real_root_bare_worktree_resolves_to_bare_root() {
+        // Linked worktree of a BARE repo: gitdir `<bare>/worktrees/<name>`
+        // has no `/.git/` segment — the root is the bare repo itself, and
+        // standing inside the bare dir anchors the bare repo too.
+        let root = tmpdir("bare-rr");
+        mkbare(&root.join("real.git"));
+        let bare = root.join("real.git").canonicalize().unwrap();
+        let wta = root.join("wta");
+        mkbare_worktree(&wta, &bare);
+        assert_eq!(real_root(&wta), Some(bare.clone()));
+        assert_eq!(anchor_root(&wta), Some(bare.clone()));
+        assert_eq!(anchor_root(&bare), Some(bare.clone()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn real_root_resolves_family_via_commondir_not_string_match() {
+        // A bare repo STORED under a dir named `worktrees`
+        // (`<root>/worktrees/proj.git`): the linked worktree's gitdir then
+        // contains TWO `/worktrees/` segments. Cutting at the first one
+        // yields the unrelated parent — the authoritative `commondir` file
+        // must decide the family root instead.
+        let root = tmpdir("commondir-bare");
+        let bare = root.join("worktrees/proj.git");
+        mkbare(&bare);
+        let wta = root.join("wta");
+        mkbare_worktree(&wta, &bare);
+        let bare = bare.canonicalize().unwrap();
+        assert_eq!(real_root(&wta), Some(bare.clone()));
+        assert_eq!(anchor_root(&wta), Some(bare.clone()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_keeps_linked_worktree_of_outside_bare_repo() {
+        // Bare variant of scan_keeps_sibling_worktrees_of_outside_repo: the
+        // linked worktrees of a bare repo outside the scan get their own
+        // groups — the bare root outside the scan must not swallow them.
+        let outside = tmpdir("bare-outside");
+        mkbare(&outside.join("real.git"));
+        let bare = outside.join("real.git").canonicalize().unwrap();
+        let root = tmpdir("bare-sib");
+        let wta = root.join("wta");
+        mkbare_worktree(&wta, &bare);
+        assert_eq!(labels(&root, 1), vec!["wta"]);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
     // --- Real-git helpers: the family view depends on actual
     // `git worktree list` output, which the fs-only fakes can't express.
+
+    /// Serializes real-git tests: `git::git_calls` is a process-global
+    /// counter — parallel tests would pollute each other's deltas.
+    static GIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn rgit(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
@@ -714,10 +1107,24 @@ mod tests {
         rgit(&proj, &["init", "-q"]);
         fs::write(proj.join("f.txt"), "x").unwrap();
         rgit(&proj, &["add", "."]);
-        rgit(&proj, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        rgit(
+            &proj,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
         for b in ["a", "b"] {
             let wt = root.join(format!("wt-{b}"));
-            rgit(&proj, &["worktree", "add", "-q", "-b", b, wt.to_str().unwrap()]);
+            rgit(
+                &proj,
+                &["worktree", "add", "-q", "-b", b, wt.to_str().unwrap()],
+            );
         }
         (proj, root.join("wt-a"), root.join("wt-b"))
     }
@@ -727,10 +1134,16 @@ mod tests {
         // The 0.1.7 report: anchored run sees only ./proj — wt-a/wt-b are
         // dropped by the subtree filter, the current worktree is invisible.
         let (proj, wta, _wtb) = real_repo_with_siblings("anchor-family");
+        let _guard = GIT_LOCK.lock().unwrap();
         let (proj, wta) = (proj.canonicalize().unwrap(), wta.canonicalize().unwrap());
-        let rows = collect_repo_rows(&proj, None, &wta, None, false, false).unwrap();
+        let (rows, errors) =
+            collect_repo_rows(&proj, None, &wta, None, false, false, &mut HashMap::new()).unwrap();
+        assert!(errors.is_empty(), "healthy family: no diagnostics");
         assert_eq!(rows.len(), 3, "anchored run must list the whole family");
-        let a = rows.iter().find(|r| r.branch == "a").expect("branch a listed");
+        let a = rows
+            .iter()
+            .find(|r| r.branch == "a")
+            .expect("branch a listed");
         assert!(a.current, "current worktree must carry the * marker");
     }
 
@@ -739,8 +1152,100 @@ mod tests {
         // Scan guard: a group shows its own folder only — siblings outside
         // it are the other groups' business (v0.1.4 semantics, no dup rows).
         let (proj, _wta, _wtb) = real_repo_with_siblings("scan-family");
+        let _guard = GIT_LOCK.lock().unwrap();
         let proj = proj.canonicalize().unwrap();
-        let rows = collect_repo_rows(&proj, Some(&proj), &proj, None, false, false).unwrap();
+        let (rows, errors) = collect_repo_rows(
+            &proj,
+            Some(&proj),
+            &proj,
+            None,
+            false,
+            false,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert!(errors.is_empty());
         assert_eq!(rows.len(), 1, "scan group = the repo folder itself");
+    }
+
+    #[test]
+    fn bare_family_lists_bare_and_linked_from_inside_bare() {
+        // Inside a bare repo: the whole bare+linked family, anchored at the
+        // bare root; a linked worktree resolves to the bare root as well.
+        let root = tmpdir("bare-family");
+        let _guard = GIT_LOCK.lock().unwrap();
+        let seed = root.join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        rgit(&seed, &["init", "-q", "-b", "main"]);
+        fs::write(seed.join("f.txt"), "x").unwrap();
+        rgit(&seed, &["add", "."]);
+        rgit(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let bare = root.join("bare.git");
+        rgit(
+            &seed,
+            &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
+        );
+        let wta = root.join("wta");
+        rgit(
+            &bare,
+            &["worktree", "add", "-q", "-b", "a", wta.to_str().unwrap()],
+        );
+        let (bare, wta) = (bare.canonicalize().unwrap(), wta.canonicalize().unwrap());
+        assert_eq!(
+            anchor_root(&bare),
+            Some(bare.clone()),
+            "inside bare: anchor = bare root"
+        );
+        assert_eq!(
+            anchor_root(&wta),
+            Some(bare.clone()),
+            "linked wt anchors at bare root"
+        );
+        let (rows, errors) =
+            collect_repo_rows(&bare, None, &bare, None, false, false, &mut HashMap::new()).unwrap();
+        assert!(errors.is_empty(), "healthy family: no diagnostics");
+        assert_eq!(rows.len(), 2, "bare entry + linked worktree");
+        assert!(
+            rows.iter().any(|r| r.branch == "a"),
+            "linked worktree listed"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.state.iter().any(|s| matches!(s, render::StateSeg::Bare))),
+            "bare entry listed"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn worktree_list_runs_once_per_family() {
+        // One family = ONE `git worktree list` even across repeated collects
+        // (cache keyed by canonical root); statuses still run per worktree.
+        let (proj, wta, _wtb) = real_repo_with_siblings("cache-family");
+        let _guard = GIT_LOCK.lock().unwrap();
+        let (proj, wta) = (proj.canonicalize().unwrap(), wta.canonicalize().unwrap());
+        let mut families = HashMap::new();
+        let before = git::git_calls();
+        collect_repo_rows(&proj, None, &wta, None, false, false, &mut families).unwrap();
+        let after_first = git::git_calls();
+        collect_repo_rows(&proj, None, &wta, None, false, false, &mut families).unwrap();
+        let after_second = git::git_calls();
+        assert_eq!(after_first - before, 4, "1 worktree list + 3 statuses");
+        assert_eq!(
+            after_second - after_first,
+            3,
+            "statuses only — list came from cache"
+        );
     }
 }
